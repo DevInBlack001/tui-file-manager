@@ -184,6 +184,8 @@ pub struct UiConfig {
     pub show_icons: bool,
     /// File list rendering: a row-per-entry table, or an icon grid.
     pub view_mode: ViewMode,
+    /// Show the toolbar and breadcrumb rows (hidden automatically on small terminals).
+    pub toolbar: bool,
 }
 
 impl Default for UiConfig {
@@ -198,6 +200,7 @@ impl Default for UiConfig {
             sidebar_row_spacing: 1,
             show_icons:          true,
             view_mode:           ViewMode::List,
+            toolbar:             true,
         }
     }
 }
@@ -346,6 +349,7 @@ layout_mode         = "left"    # left | right | top | no_sidebar | no_preview |
 sidebar_row_spacing = 1         # blank rows between sidebar entries
 show_icons          = true
 view_mode           = "list"    # list | compact | detailed | grid | tree | columns
+toolbar             = true      # toolbar + breadcrumb rows (auto-hidden on small terminals)
 
 [preview]
 enabled          = true

@@ -5,6 +5,8 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use crate::config::LayoutMode;
 
 pub struct Panes {
+    pub toolbar: Rect,
+    pub crumbs: Rect,
     pub sidebar: Rect,
     pub filelist: Rect,
     pub preview: Rect,
@@ -12,6 +14,9 @@ pub struct Panes {
     pub status: Rect,
 }
 
+/// Toolbar and breadcrumbs need at least this much terminal.
+const MIN_CHROME_ROWS: u16 = 14;
+const MIN_CHROME_COLS: u16 = 40;
 const MIN_SIDEBAR_COLS: u16 = 16;
 const MIN_SIDEBAR_ROWS: u16 = 6;
 /// Stats always shows a fixed, small set of fields (see ui/preview.rs's
@@ -41,10 +46,22 @@ fn split_preview(preview: Rect) -> (Rect, Rect) {
 /// minimum size, as long as the terminal affords it (on a pathologically
 /// small terminal this degrades gracefully down to whatever space is
 /// available rather than panicking).
-pub fn compute(area: Rect, sidebar_pct: u8, preview_pct: u8, layout_mode: LayoutMode) -> Panes {
-    let [body, status] = Layout::default()
+pub fn compute(
+    area: Rect,
+    sidebar_pct: u8,
+    preview_pct: u8,
+    layout_mode: LayoutMode,
+    show_toolbar: bool,
+) -> Panes {
+    let chrome_h: u16 = if show_toolbar && area.height >= MIN_CHROME_ROWS && area.width >= MIN_CHROME_COLS { 1 } else { 0 };
+    let [toolbar, crumbs, body, status] = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(chrome_h),
+            Constraint::Length(chrome_h),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
         .areas(area);
 
     if layout_mode == LayoutMode::Top {
@@ -64,7 +81,7 @@ pub fn compute(area: Rect, sidebar_pct: u8, preview_pct: u8, layout_mode: Layout
             .areas(rest);
 
         let (preview_top, stats) = split_preview(preview);
-        return Panes { sidebar, filelist, preview: preview_top, stats, status };
+        return Panes { toolbar, crumbs, sidebar, filelist, preview: preview_top, stats, status };
     }
 
     let total = body.width;
@@ -102,9 +119,49 @@ pub fn compute(area: Rect, sidebar_pct: u8, preview_pct: u8, layout_mode: Layout
     // focused file), so the whole preview-sized area goes to the disks
     // panel instead of being split.
     if layout_mode == LayoutMode::Disks {
-        return Panes { sidebar, filelist, preview, stats: Rect::default(), status };
+        return Panes { toolbar, crumbs, sidebar, filelist, preview, stats: Rect::default(), status };
     }
 
     let (preview_top, stats) = split_preview(preview);
-    Panes { sidebar, filelist, preview: preview_top, stats, status }
+    Panes { toolbar, crumbs, sidebar, filelist, preview: preview_top, stats, status }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn overlap(a: Rect, b: Rect) -> bool {
+        a.width > 0 && b.width > 0 && a.height > 0 && b.height > 0 && a.intersects(b)
+    }
+
+    #[test]
+    fn toolbar_hidden_when_small() {
+        let area = Rect::new(0, 0, 80, 12);
+        let p = compute(area, 18, 36, LayoutMode::Left, true);
+        assert_eq!(p.toolbar.height, 0);
+        assert_eq!(p.crumbs.height, 0);
+        assert_eq!(p.filelist.y, 0);
+        assert_eq!(p.filelist.height + p.status.height, 12);
+        let narrow = compute(Rect::new(0, 0, 39, 30), 18, 36, LayoutMode::Left, true);
+        assert_eq!(narrow.toolbar.height, 0);
+        let off = compute(Rect::new(0, 0, 100, 30), 18, 36, LayoutMode::Left, false);
+        assert_eq!(off.toolbar.height, 0);
+        assert_eq!(off.crumbs.height, 0);
+    }
+
+    #[test]
+    fn toolbar_shown_when_large() {
+        let p = compute(Rect::new(0, 0, 100, 30), 18, 36, LayoutMode::Left, true);
+        assert_eq!(p.toolbar.height, 1);
+        assert_eq!(p.crumbs.height, 1);
+        assert_eq!(p.toolbar.y, 0);
+        assert_eq!(p.crumbs.y, 1);
+        assert_eq!(p.filelist.y, 2);
+        assert_eq!(p.filelist.height, 30 - 2 - 1);
+        assert_eq!(p.preview.y, 2, "preview sits below the chrome");
+        assert!(!overlap(p.filelist, p.preview));
+        assert!(!overlap(p.preview, p.stats));
+        assert!(!overlap(p.toolbar, p.filelist));
+        assert!(!overlap(p.crumbs, p.preview));
+    }
 }

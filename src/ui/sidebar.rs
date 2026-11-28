@@ -3,7 +3,7 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph, BorderType};
 use ratatui::Frame;
 
 use crate::core::bookmarks::Bookmark;
@@ -23,7 +23,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {
     let theme = &app.theme;
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.accent))
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if app.sidebar_focused { theme.accent } else { theme.border_muted }))
         .style(Style::default().bg(theme.bg).fg(theme.fg));
 
     let inner = block.inner(area);

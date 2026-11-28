@@ -6,7 +6,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Row, Table};
+use ratatui::widgets::{Block, Borders, Paragraph, Row, Table, BorderType};
 use ratatui::Frame;
 
 use crate::app::App;
@@ -49,7 +49,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.accent))
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if !app.sidebar_focused { theme.accent } else { theme.border_muted }))
         .title(Line::from(title_spans))
         .style(Style::default().bg(theme.bg).fg(theme.fg));
 

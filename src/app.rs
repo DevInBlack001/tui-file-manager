@@ -1780,10 +1780,29 @@ mod deadline_tests {
             app.config.ui.sidebar_width_pct,
             app.config.ui.preview_width_pct,
             app.config.ui.layout_mode,
+            app.config.ui.toolbar,
         );
         let inner = ratatui::widgets::Block::default()
             .borders(ratatui::widgets::Borders::ALL)
             .inner(panes.filelist);
         assert_eq!(app.hits.at(inner.x, inner.y), Some(Target::Row(0)));
+    }
+
+    #[test]
+    fn preview_area_is_post_chrome_rect() {
+        let mut app = idle_app();
+        app.config.ui.layout_mode = crate::config::LayoutMode::default();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let panes = crate::ui::layout::compute(
+            Rect::new(0, 0, 100, 30),
+            app.config.ui.sidebar_width_pct,
+            app.config.ui.preview_width_pct,
+            app.config.ui.layout_mode,
+            app.config.ui.toolbar,
+        );
+        assert_eq!(app.preview_area, panes.preview);
+        assert!(app.preview_area.y >= panes.crumbs.y + panes.crumbs.height, "preview sits below the chrome rows");
+        assert_eq!(panes.toolbar.height, 1);
     }
 }

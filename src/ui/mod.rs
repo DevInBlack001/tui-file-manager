@@ -2,6 +2,7 @@
 // bar, and overlays the help screen when active.
 
 pub mod ansi;
+pub mod chrome;
 pub mod disks;
 pub mod filelist;
 pub mod hit;
@@ -96,12 +97,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.config.ui.sidebar_width_pct,
         app.config.ui.preview_width_pct,
         app.config.ui.layout_mode,
+        app.config.ui.toolbar,
     );
 
     app.preview_area = panes.preview;
     let mut hits = std::mem::take(&mut app.hits);
     hits.clear();
 
+    chrome::render_toolbar(frame, panes.toolbar, app, &mut hits);
+    chrome::render_crumbs(frame, panes.crumbs, app, &mut hits);
     if panes.sidebar.width > 0 && panes.sidebar.height > 0 {
         sidebar::render(frame, panes.sidebar, app, &mut hits);
     }

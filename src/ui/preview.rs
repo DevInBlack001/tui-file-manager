@@ -4,7 +4,7 @@
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap, BorderType};
 use ratatui::Frame;
 
 use crate::app::App;
@@ -21,8 +21,9 @@ pub fn render_preview(frame: &mut Frame, area: Rect, app: &App) {
     let theme = &app.theme;
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .title(" Preview ")
-        .border_style(Style::default().fg(theme.accent))
+        .border_style(Style::default().fg(theme.border_muted))
         .style(Style::default().bg(theme.bg).fg(theme.fg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -111,8 +112,9 @@ pub fn render_stats(frame: &mut Frame, area: Rect, app: &App) {
     let theme = &app.theme;
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .title(" Stats ")
-        .border_style(Style::default().fg(theme.accent))
+        .border_style(Style::default().fg(theme.border_muted))
         .style(Style::default().bg(theme.bg).fg(theme.fg));
     let inner = block.inner(area);
     frame.render_widget(block, area);

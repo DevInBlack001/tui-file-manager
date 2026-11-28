@@ -89,7 +89,7 @@ pub fn load_from_file(path: &std::path::Path) -> Result<Theme, String> {
     let def_blue     = Color::Rgb(114, 122, 187);
     let def_magenta  = Color::Rgb(175, 157, 241);
 
-    Ok(Theme {
+    let mut t = Theme {
         fg:           get_color(&value, "foreground",        def_fg),
         fg_dim:       get_color(&value, "dark_foreground",   def_fg_dim),
         fg_bright:    get_color(&value, "bright_foreground", def_fg_bri),
@@ -106,5 +106,11 @@ pub fn load_from_file(path: &std::path::Path) -> Result<Theme, String> {
         cyan:         get_color(&value, "cyan",              def_cyan),
         blue:         get_color(&value, "blue",              def_blue),
         magenta:      get_color(&value, "magenta",           def_magenta),
-    })
+        hover_bg: Color::Reset,
+        selection_soft: Color::Reset,
+        border_muted: Color::Reset,
+        pill_bg: Color::Reset,
+    };
+    t.derive_chrome();
+    Ok(t)
 }

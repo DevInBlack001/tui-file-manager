@@ -5,7 +5,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Gauge, Paragraph};
+use ratatui::widgets::{Block, Borders, Gauge, Paragraph, BorderType};
 use ratatui::Frame;
 
 use crate::core::diskspace::{self, DiskInfo};
@@ -16,8 +16,9 @@ const CARD_HEIGHT: u16 = 4;
 pub fn render(frame: &mut Frame, area: Rect, theme: &Theme) {
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .title(" Disks ")
-        .border_style(Style::default().fg(theme.accent))
+        .border_style(Style::default().fg(theme.border_muted))
         .style(Style::default().bg(theme.bg).fg(theme.fg));
     let inner = block.inner(area);
     frame.render_widget(block, area);

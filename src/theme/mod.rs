@@ -22,6 +22,27 @@ pub struct Theme {
     pub cyan: Color,
     pub blue: Color,
     pub magenta: Color,
+    /// Chrome colours, derived from the fields above by `derive_chrome`.
+    pub hover_bg: Color,
+    pub selection_soft: Color,
+    pub border_muted: Color,
+    pub pill_bg: Color,
+}
+
+impl Theme {
+    /// Fill the chrome fields from the base palette. Every loader calls this
+    /// last so Omarchy, pywal and builtin palettes all get them.
+    pub fn derive_chrome(&mut self) {
+        self.hover_bg = self.bg_lighter;
+        self.selection_soft = self.selection_bg;
+        self.border_muted = self.muted;
+        // Pills sit on the status bar (bg_darker); keep them distinguishable.
+        self.pill_bg = if self.bg_dark == self.bg_darker { self.bg_lighter } else { self.bg_dark };
+        // Hover rows sit on bg; keep the highlight visible.
+        if self.hover_bg == self.bg {
+            self.hover_bg = self.selection_bg;
+        }
+    }
 }
 
 pub mod aether;
@@ -116,4 +137,19 @@ fn omarchy_candidates() -> Vec<PathBuf> {
     }
 
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrome_fields_derived_for_fallback() {
+        let t = fallback_theme();
+        assert_eq!(t.hover_bg, t.bg_lighter);
+        assert_eq!(t.selection_soft, t.selection_bg);
+        assert_eq!(t.border_muted, t.muted);
+        assert_ne!(t.pill_bg, t.bg_darker, "pill must differ from the status bar bg");
+        assert_ne!(t.pill_bg, Color::Reset);
+    }
 }
