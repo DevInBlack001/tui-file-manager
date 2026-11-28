@@ -101,6 +101,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     );
 
     app.preview_area = panes.preview;
+    app.sidebar_visible = panes.sidebar.width > 0 && panes.sidebar.height > 0;
     let mut hits = std::mem::take(&mut app.hits);
     hits.clear();
 

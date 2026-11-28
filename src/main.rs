@@ -138,14 +138,17 @@ fn finish(graphics_shown: Option<(PathBuf, Rect)>) -> io::Result<()> {
 }
 
 /// Apply one terminal event to the app. Returns true when the program
-/// should quit. Any event marks the screen dirty.
+/// should quit. Key and paste events mark the screen dirty; mouse events
+/// leave that to `App::on_mouse`, which knows whether anything changed.
 fn handle_event(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
     ev: Event,
     graphics_shown: &mut Option<(PathBuf, Rect)>,
 ) -> io::Result<bool> {
-    app.mark_dirty();
+    if !matches!(ev, Event::Mouse(_)) {
+        app.mark_dirty();
+    }
     let action = match ev {
         Event::Key(key) => app.on_key(key),
         Event::Mouse(m) => app.on_mouse(m),

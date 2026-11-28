@@ -33,8 +33,11 @@ impl Theme {
     /// Fill the chrome fields from the base palette. Every loader calls this
     /// last so Omarchy, pywal and builtin palettes all get them.
     pub fn derive_chrome(&mut self) {
-        self.hover_bg = self.bg_lighter;
-        self.selection_soft = self.selection_bg;
+        // Hover is a faint lift from bg toward bg_lighter, the soft selection
+        // a stronger one toward selection_bg; the cursor row keeps the full
+        // selection_bg, so all three read as different steps.
+        self.hover_bg = blend(self.bg, self.bg_lighter, 40).unwrap_or(self.bg_lighter);
+        self.selection_soft = blend(self.bg, self.selection_bg, 75).unwrap_or(self.selection_bg);
         self.border_muted = self.muted;
         // Pills sit on the status bar (bg_darker); keep them distinguishable.
         self.pill_bg = if self.bg_dark == self.bg_darker { self.bg_lighter } else { self.bg_dark };
@@ -43,6 +46,14 @@ impl Theme {
             self.hover_bg = self.selection_bg;
         }
     }
+}
+
+/// Linear blend of two RGB colours: `pct` percent of the way from `a` to `b`.
+/// None when either is not an RGB colour.
+fn blend(a: Color, b: Color, pct: u32) -> Option<Color> {
+    let (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) = (a, b) else { return None };
+    let mix = |x: u8, y: u8| ((x as u32 * (100 - pct) + y as u32 * pct + 50) / 100) as u8;
+    Some(Color::Rgb(mix(ar, br), mix(ag, bg), mix(ab, bb)))
 }
 
 pub mod aether;
@@ -146,10 +157,21 @@ mod tests {
     #[test]
     fn chrome_fields_derived_for_fallback() {
         let t = fallback_theme();
-        assert_eq!(t.hover_bg, t.bg_lighter);
-        assert_eq!(t.selection_soft, t.selection_bg);
+        assert_ne!(t.hover_bg, t.bg);
+        assert_ne!(t.selection_soft, t.bg);
         assert_eq!(t.border_muted, t.muted);
         assert_ne!(t.pill_bg, t.bg_darker, "pill must differ from the status bar bg");
         assert_ne!(t.pill_bg, Color::Reset);
+    }
+
+    #[test]
+    fn hover_selection_and_soft_are_pairwise_distinct() {
+        let t = fallback_theme();
+        assert_ne!(t.hover_bg, t.selection_bg);
+        assert_ne!(t.hover_bg, t.selection_soft);
+        assert_ne!(t.selection_bg, t.selection_soft);
+        assert_ne!(t.hover_bg, t.bg);
+        assert_ne!(t.selection_soft, t.bg);
+        assert_ne!(t.selection_bg, t.bg);
     }
 }

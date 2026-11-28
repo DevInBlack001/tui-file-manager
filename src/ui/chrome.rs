@@ -2,7 +2,7 @@
 // Renderers only draw and record hit regions; click behaviour lives in the
 // mouse handler.
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -40,6 +40,14 @@ pub fn crumb_segments(path: &Path) -> Vec<String> {
             Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
             _ => None,
         })
+        .collect()
+}
+
+/// Absolute path of breadcrumb segment `i` (as numbered by `crumb_segments`).
+pub fn crumb_path(path: &Path, i: usize) -> PathBuf {
+    path.components()
+        .filter(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+        .take(i + 1)
         .collect()
 }
 
@@ -124,7 +132,6 @@ pub fn render_crumbs(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap
 
 /// Vertical scrollbar along the right edge of `area`. Draws nothing when
 /// everything is visible.
-#[allow(dead_code)] // consumed by the scrollbar drag work in the next task
 pub fn scrollbar(frame: &mut Frame, area: Rect, total: usize, offset: usize, visible: usize, theme: &Theme) {
     if total <= visible || area.height == 0 {
         return;
@@ -147,5 +154,13 @@ mod tests {
         let segs = crumb_segments(std::path::Path::new("/home/a/b"));
         assert_eq!(segs, vec!["/", "home", "a", "b"]);
         assert_eq!(crumb_segments(std::path::Path::new("/")), vec!["/"]);
+    }
+
+    #[test]
+    fn crumb_path_prefixes() {
+        let p = std::path::Path::new("/home/a/b");
+        assert_eq!(crumb_path(p, 0), PathBuf::from("/"));
+        assert_eq!(crumb_path(p, 2), PathBuf::from("/home/a"));
+        assert_eq!(crumb_path(p, 3), PathBuf::from("/home/a/b"));
     }
 }

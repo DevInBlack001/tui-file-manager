@@ -19,7 +19,7 @@ struct SidebarStyle<'a> {
     show_icons: bool,
 }
 
-pub fn render(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {
+pub fn render(frame: &mut Frame, area: Rect, app: &mut App, hits: &mut HitMap) {
     let theme = &app.theme;
     let block = Block::default()
         .borders(Borders::ALL)
@@ -30,6 +30,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    let hover = match app.hover {
+        Some(Target::SidebarItem(i)) => Some(i),
+        _ => None,
+    };
     let style = SidebarStyle { width: inner.width, theme, show_icons: app.config.ui.show_icons };
     let mut lines: Vec<Line> = Vec::new();
     let mut idx = 1u8;
@@ -52,7 +56,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {
             current_line = lines.len();
         }
         item_lines.push((lines.len(), flat_pos));
-        lines.push(bookmark_line(bm, is_current, has_cursor, idx, &style));
+        lines.push(bookmark_line(bm, is_current, has_cursor, hover == Some(flat_pos), idx, &style));
         for _ in 0..row_gap {
             lines.push(Line::from(""));
         }
@@ -70,7 +74,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {
                 current_line = lines.len();
             }
             item_lines.push((lines.len(), flat_pos));
-            lines.push(bookmark_line(bm, is_current, has_cursor, idx, &style));
+            lines.push(bookmark_line(bm, is_current, has_cursor, hover == Some(flat_pos), idx, &style));
             for _ in 0..row_gap {
                 lines.push(Line::from(""));
             }
@@ -89,7 +93,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {
                 current_line = lines.len();
             }
             item_lines.push((lines.len(), flat_pos));
-            lines.push(bookmark_line(bm, is_current, has_cursor, idx, &style));
+            lines.push(bookmark_line(bm, is_current, has_cursor, hover == Some(flat_pos), idx, &style));
             for _ in 0..row_gap {
                 lines.push(Line::from(""));
             }
@@ -108,7 +112,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {
                 current_line = lines.len();
             }
             item_lines.push((lines.len(), flat_pos));
-            lines.push(bookmark_line(bm, is_current, has_cursor, idx, &style));
+            lines.push(bookmark_line(bm, is_current, has_cursor, hover == Some(flat_pos), idx, &style));
             for _ in 0..row_gap {
                 lines.push(Line::from(""));
             }
@@ -121,11 +125,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {
     // few rows), keep the highlighted entry in view rather than silently
     // clipping the bottom of the list with no way to reach it.
     let visible = inner.height as usize;
-    let scroll_y = if lines.len() <= visible {
-        0
-    } else {
-        let max_start = lines.len() - visible;
-        current_line.saturating_sub(visible / 2).min(max_start)
+    let max_start = lines.len().saturating_sub(visible);
+    let scroll_y = match app.sidebar_scroll {
+        Some(s) => s.min(max_start),
+        None => current_line.saturating_sub(visible / 2).min(max_start),
     };
 
     for (line, flat) in item_lines {
@@ -135,6 +138,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {
     }
 
     frame.render_widget(Paragraph::new(lines).scroll((scroll_y as u16, 0)), inner);
+    app.sidebar_scroll_pos = scroll_y;
+    app.sidebar_scroll_max = max_start;
 }
 
 fn section_header(title: &str, width: u16, theme: &Theme) -> Line<'static> {
@@ -150,7 +155,7 @@ fn section_header(title: &str, width: u16, theme: &Theme) -> Line<'static> {
     ])
 }
 
-fn bookmark_line<'a>(bm: &'a Bookmark, is_current: bool, has_cursor: bool, idx: u8, style: &SidebarStyle) -> Line<'a> {
+fn bookmark_line<'a>(bm: &'a Bookmark, is_current: bool, has_cursor: bool, hovered: bool, idx: u8, style: &SidebarStyle) -> Line<'a> {
     let (name, exists, width, theme) = (bm.name.as_str(), bm.exists, style.width, style.theme);
     let number = if idx <= 9 { idx.to_string() } else { " ".to_string() };
     let marker = if is_current { "\u{25b8}" } else { " " };
@@ -172,6 +177,8 @@ fn bookmark_line<'a>(bm: &'a Bookmark, is_current: bool, has_cursor: bool, idx: 
         Some(theme.accent)
     } else if is_current {
         Some(theme.selection_bg)
+    } else if hovered {
+        Some(theme.hover_bg)
     } else {
         None
     };
@@ -198,7 +205,7 @@ fn bookmark_line<'a>(bm: &'a Bookmark, is_current: bool, has_cursor: bool, idx: 
             with_bg(Style::default().fg(theme.accent)),
         )
     } else {
-        (Style::default().fg(theme.fg), Style::default().fg(theme.muted))
+        (with_bg(Style::default().fg(theme.fg)), with_bg(Style::default().fg(theme.muted)))
     };
     let marker_style = with_bg(Style::default().fg(if is_current { theme.accent } else { theme.bg }));
 
@@ -228,7 +235,7 @@ fn bookmark_line<'a>(bm: &'a Bookmark, is_current: bool, has_cursor: bool, idx: 
         };
         spans.push(Span::styled(percent, with_bg(Style::default().fg(percent_color))));
     }
-    if is_current && !pad.is_empty() {
+    if (is_current || hovered) && !pad.is_empty() {
         spans.push(Span::styled(pad, with_bg(Style::default())));
     }
     Line::from(spans)

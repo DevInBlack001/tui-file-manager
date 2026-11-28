@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
 use crate::config::{Config, SortKey};
@@ -23,7 +23,8 @@ use crate::fs::trash::{self, TrashError, TrashItem};
 use crate::fs::xdg::XdgDirs;
 use crate::preview::{PreviewContent, Previewer};
 use crate::theme::Theme;
-use crate::ui::hit::{HitMap, Target};
+use crate::mouse::ClickTracker;
+use crate::ui::hit::{HitMap, Target, ToolbarBtn};
 
 // ---------------------------------------------------------------------------
 // Action - things app.rs cannot do itself because it does not own the
@@ -252,7 +253,26 @@ pub struct App {
     pub mouse_pos: (u16, u16),
     /// True while a drag or animation needs frame-rate redraws.
     pub animating: bool,
+    pub clicks: ClickTracker,
+
+    /// Directories left via `navigate_to`, newest last (capped).
+    pub history: Vec<PathBuf>,
+    /// Directories left via `go_back`, newest last (capped).
+    pub forward: Vec<PathBuf>,
+
+    /// Manual sidebar scroll offset set by the wheel; None follows the
+    /// current/cursor entry. Position and maximum come from the last draw.
+    pub sidebar_scroll: Option<usize>,
+    pub sidebar_scroll_pos: usize,
+    pub sidebar_scroll_max: usize,
+    /// False while the layout mode hides the sidebar (set by the last draw).
+    pub sidebar_visible: bool,
 }
+
+/// Longest back/forward stack.
+const HISTORY_CAP: usize = 100;
+/// Rows the wheel moves per notch.
+const WHEEL_STEP: isize = 3;
 
 impl App {
     // -----------------------------------------------------------------------
@@ -345,6 +365,13 @@ impl App {
             hover: None,
             mouse_pos: (0, 0),
             animating: false,
+            clicks: ClickTracker::default(),
+            history: Vec::new(),
+            forward: Vec::new(),
+            sidebar_scroll: None,
+            sidebar_scroll_pos: 0,
+            sidebar_scroll_max: 0,
+            sidebar_visible: true,
         };
         app.request_preview();
         app
@@ -661,17 +688,141 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// Mouse bookkeeping: track the pointer and the hovered target, and ask
-    /// for a redraw when the hovered target changes. Click and drag
-    /// behaviours arrive in later tasks.
+    /// Mouse handling: hover bookkeeping, left-click actions, wheel. Marks
+    /// the screen dirty only when something visible changed.
     pub fn on_mouse(&mut self, ev: MouseEvent) -> Action {
         self.mouse_pos = (ev.column, ev.row);
-        let hover = self.hits.at(ev.column, ev.row);
-        if hover != self.hover {
-            self.hover = hover;
+        if !matches!(self.mode, Mode::Normal) {
+            // Hit regions belong to the screen under the overlay; ignore
+            // them. The Trash and Open-with pickers let the wheel move their
+            // selection.
+            if self.hover.take().is_some() {
+                self.mark_dirty();
+            }
+            let step = match ev.kind {
+                MouseEventKind::ScrollDown => 1,
+                MouseEventKind::ScrollUp => -1,
+                _ => return Action::None,
+            };
+            match &mut self.mode {
+                Mode::Trash { items, selected, .. } if !items.is_empty() => {
+                    *selected = (*selected as isize + step).clamp(0, items.len() as isize - 1) as usize;
+                    self.mark_dirty();
+                }
+                Mode::OpenWithPicker { apps, selected } if !apps.is_empty() => {
+                    *selected = (*selected as isize + step).clamp(0, apps.len() as isize - 1) as usize;
+                    self.mark_dirty();
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
+
+        let target = self.hits.at(ev.column, ev.row);
+        if target != self.hover {
+            self.hover = target;
             self.mark_dirty();
         }
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => self.click(target, ev),
+            MouseEventKind::ScrollDown => self.wheel(target, WHEEL_STEP),
+            MouseEventKind::ScrollUp => self.wheel(target, -WHEEL_STEP),
+            _ => {}
+        }
         Action::None
+    }
+
+    fn click(&mut self, target: Option<Target>, ev: MouseEvent) {
+        let double = self.clicks.click(ev.column, ev.row, Instant::now());
+        let Some(target) = target else { return };
+        match target {
+            Target::Row(i) => self.click_row(i, ev.modifiers, double),
+            Target::SidebarItem(i) => {
+                self.sidebar_focused = true;
+                self.sidebar_cursor = i;
+                self.jump_to_bookmark(i);
+                self.mark_dirty();
+            }
+            Target::Crumb(i) => {
+                let segs = crate::ui::chrome::crumb_segments(&self.cwd).len();
+                if i + 1 < segs {
+                    let path = crate::ui::chrome::crumb_path(&self.cwd, i);
+                    self.navigate_to(path);
+                    self.mark_dirty();
+                }
+            }
+            Target::Toolbar(btn) => {
+                match btn {
+                    ToolbarBtn::Back => self.go_back(),
+                    ToolbarBtn::Forward => self.go_forward(),
+                    ToolbarBtn::Up => self.go_parent(),
+                    ToolbarBtn::NewFolder => self.mode = Mode::Prompt(PromptKind::Mkdir, Input::default()),
+                    ToolbarBtn::View => self.cycle_view_mode(),
+                    ToolbarBtn::Layout => self.cycle_layout_mode(),
+                    ToolbarBtn::Theme => self.refresh(),
+                }
+                self.mark_dirty();
+            }
+            // Blank list space, scrollbars and the rest arrive with later
+            // mouse work; a plain click there changes nothing.
+            _ => {}
+        }
+    }
+
+    fn click_row(&mut self, i: usize, mods: KeyModifiers, double: bool) {
+        let len = self.visible_entries().len();
+        if i >= len {
+            return;
+        }
+        self.sidebar_focused = false;
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let shift = mods.contains(KeyModifiers::SHIFT);
+        if ctrl || shift {
+            let prev = self.cursor;
+            if shift {
+                let (lo, hi) = (prev.min(i), prev.max(i));
+                let paths: Vec<PathBuf> = self.visible_entries()[lo..=hi].iter().map(|e| e.path.clone()).collect();
+                self.selected.extend(paths);
+            } else {
+                let path = self.visible_entries()[i].path.clone();
+                if !self.selected.remove(&path) {
+                    self.selected.insert(path);
+                }
+            }
+            self.set_cursor(i);
+        } else {
+            self.set_cursor(i);
+            if double {
+                self.enter_selected();
+            }
+        }
+        self.mark_dirty();
+    }
+
+    fn set_cursor(&mut self, i: usize) {
+        if i != self.cursor {
+            self.cursor = i;
+            self.request_preview();
+        }
+    }
+
+    fn wheel(&mut self, target: Option<Target>, delta: isize) {
+        match target {
+            Some(Target::SidebarItem(_)) => {
+                let base = self.sidebar_scroll.unwrap_or(self.sidebar_scroll_pos);
+                let next = (base as isize + delta).clamp(0, self.sidebar_scroll_max as isize) as usize;
+                self.sidebar_scroll = Some(next);
+                self.mark_dirty();
+            }
+            Some(Target::Row(_)) | Some(Target::ListBlank) | Some(Target::Scrollbar(_)) => {
+                let before = self.cursor;
+                self.move_cursor(delta);
+                if self.cursor != before {
+                    self.mark_dirty();
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Bracketed paste (stub until drag and drop lands).
@@ -735,11 +886,43 @@ impl App {
             self.set_error(format!("not a directory: {}", path.display()));
             return;
         }
+        if path != self.cwd {
+            push_capped(&mut self.history, self.cwd.clone());
+            self.forward.clear();
+        }
+        self.enter_dir(path);
+    }
+
+    /// Switch to `path` (already checked to be a directory) without touching
+    /// the back/forward stacks.
+    fn enter_dir(&mut self, path: PathBuf) {
         self.cwd = path;
         self.viewing_recents = false;
         self.recents.push(self.cwd.clone());
         self.recents.save();
         self.reload_listing();
+    }
+
+    /// Return to the previous directory (toolbar Back).
+    pub fn go_back(&mut self) {
+        let Some(prev) = self.history.pop() else { return };
+        if !prev.is_dir() {
+            self.set_error(format!("not a directory: {}", prev.display()));
+            return;
+        }
+        push_capped(&mut self.forward, self.cwd.clone());
+        self.enter_dir(prev);
+    }
+
+    /// Redo a `go_back` (toolbar Forward).
+    pub fn go_forward(&mut self) {
+        let Some(next) = self.forward.pop() else { return };
+        if !next.is_dir() {
+            self.set_error(format!("not a directory: {}", next.display()));
+            return;
+        }
+        push_capped(&mut self.history, self.cwd.clone());
+        self.enter_dir(next);
     }
 
     fn enter_selected(&mut self) {
@@ -809,6 +992,7 @@ impl App {
         if len == 0 {
             return;
         }
+        self.sidebar_scroll = None;
         let next = self.sidebar_cursor as isize + delta;
         self.sidebar_cursor = next.clamp(0, len as isize - 1) as usize;
     }
@@ -1436,6 +1620,7 @@ impl App {
                 if self.sidebar_focused { self.sidebar_focused = false } else { self.go_parent() }
             }
             KeyCode::Char('b') => {
+                self.sidebar_scroll = None;
                 self.sidebar_focused = !self.sidebar_focused;
                 self.sidebar_cursor = 0;
             }
@@ -1598,6 +1783,13 @@ impl App {
 // ---------------------------------------------------------------------------
 // Free helpers
 // ---------------------------------------------------------------------------
+
+fn push_capped(stack: &mut Vec<PathBuf>, path: PathBuf) {
+    stack.push(path);
+    if stack.len() > HISTORY_CAP {
+        stack.remove(0);
+    }
+}
 
 /// Split a shell-style command line (e.g. `$EDITOR`'s value, or an
 /// "open with" prompt entry) into a resolved absolute binary path plus its
@@ -1804,5 +1996,377 @@ mod deadline_tests {
         assert_eq!(app.preview_area, panes.preview);
         assert!(app.preview_area.y >= panes.crumbs.y + panes.crumbs.height, "preview sits below the chrome rows");
         assert_eq!(panes.toolbar.height, 1);
+    }
+}
+
+#[cfg(test)]
+mod mouse_tests {
+    use super::*;
+    use crate::ui::hit::{ScrollTarget, ToolbarBtn};
+    use crossterm::event::{MouseButton, MouseEventKind};
+
+    fn ev(kind: MouseEventKind, col: u16, row: u16, mods: KeyModifiers) -> MouseEvent {
+        MouseEvent { kind, column: col, row, modifiers: mods }
+    }
+
+    fn press(col: u16, row: u16) -> MouseEvent {
+        ev(MouseEventKind::Down(MouseButton::Left), col, row, KeyModifiers::NONE)
+    }
+
+    /// An app rooted in a temp dir with `adir/`, `a.txt`, `b.txt`, `c.txt`,
+    /// recents redirected into the temp dir so tests never touch real state.
+    fn test_app(dir: &tempfile::TempDir) -> App {
+        std::fs::create_dir(dir.path().join("adir")).unwrap();
+        for n in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(n), b"x").unwrap();
+        }
+        let mut app = App::new(Config::default(), crate::fs::xdg::resolve());
+        app.recents = Recents::at(50, dir.path().join("state").join("recents.json"));
+        app.cwd = dir.path().to_path_buf();
+        app.reload_listing();
+        app.mode = Mode::Normal;
+        app.history.clear();
+        app.forward.clear();
+        // One row per entry at x 0..20, y = index.
+        for i in 0..app.visible_entries().len() {
+            app.hits.push(Rect::new(0, i as u16, 20, 1), Target::Row(i));
+        }
+        app
+    }
+
+    fn index_of(app: &App, name: &str) -> usize {
+        app.visible_entries().iter().position(|e| e.name == name).unwrap()
+    }
+
+    #[test]
+    fn click_row_moves_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.sidebar_focused = true;
+        app.on_mouse(press(3, 2));
+        assert_eq!(app.cursor, 2);
+        assert!(!app.sidebar_focused);
+        assert!(app.needs_redraw);
+    }
+
+    #[test]
+    fn click_below_last_entry_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.hits.push(Rect::new(0, 0, 20, 20), Target::ListBlank);
+        // Re-push the rows so they win over the blank area.
+        for i in 0..app.visible_entries().len() {
+            app.hits.push(Rect::new(0, i as u16, 20, 1), Target::Row(i));
+        }
+        app.cursor = 1;
+        let p = app.focused_entry().unwrap().path.clone();
+        app.selected.insert(p.clone());
+        app.on_mouse(press(3, 15));
+        app.on_mouse(ev(MouseEventKind::Up(MouseButton::Left), 3, 15, KeyModifiers::NONE));
+        assert_eq!(app.cursor, 1);
+        assert_eq!(app.selected.len(), 1);
+        assert!(app.selected.contains(&p));
+    }
+
+    #[test]
+    fn double_click_enters_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let i = index_of(&app, "adir");
+        app.on_mouse(press(3, i as u16));
+        assert_eq!(app.cwd, dir.path());
+        app.on_mouse(press(3, i as u16));
+        assert_eq!(app.cwd, dir.path().join("adir"));
+    }
+
+    #[test]
+    fn double_click_on_file_matches_enter() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let i = index_of(&app, "a.txt");
+        app.on_mouse(press(3, i as u16));
+        app.on_mouse(press(3, i as u16));
+        assert_eq!(app.cwd, dir.path());
+        assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some("'a.txt' is not a directory"));
+    }
+
+    #[test]
+    fn ctrl_click_toggles_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let ctrl = |row| ev(MouseEventKind::Down(MouseButton::Left), 3, row, KeyModifiers::CONTROL);
+        app.on_mouse(ctrl(2));
+        assert_eq!(app.selected.len(), 1);
+        assert_eq!(app.cursor, 2);
+        app.on_mouse(ctrl(2));
+        assert!(app.selected.is_empty());
+    }
+
+    #[test]
+    fn shift_click_selects_range_from_previous_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.cursor = 1;
+        app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 3, 3, KeyModifiers::SHIFT));
+        assert_eq!(app.selected.len(), 3);
+        assert_eq!(app.cursor, 3);
+    }
+
+    #[test]
+    fn wheel_moves_cursor_clamped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let down = ev(MouseEventKind::ScrollDown, 3, 1, KeyModifiers::NONE);
+        let up = ev(MouseEventKind::ScrollUp, 3, 1, KeyModifiers::NONE);
+        app.on_mouse(down);
+        assert_eq!(app.cursor, 3);
+        app.on_mouse(down);
+        assert_eq!(app.cursor, 3, "clamped at the last entry");
+        app.on_mouse(up);
+        assert_eq!(app.cursor, 0);
+        app.on_mouse(up);
+        assert_eq!(app.cursor, 0, "clamped at the first entry");
+    }
+
+    #[test]
+    fn wheel_over_sidebar_scrolls_sidebar_not_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.hits.push(Rect::new(30, 0, 10, 5), Target::SidebarItem(0));
+        app.sidebar_scroll_max = 20;
+        app.on_mouse(ev(MouseEventKind::ScrollDown, 31, 1, KeyModifiers::NONE));
+        assert_eq!(app.cursor, 0);
+        assert_eq!(app.sidebar_scroll, Some(3));
+        app.on_mouse(ev(MouseEventKind::ScrollUp, 31, 1, KeyModifiers::NONE));
+        app.on_mouse(ev(MouseEventKind::ScrollUp, 31, 1, KeyModifiers::NONE));
+        assert_eq!(app.sidebar_scroll, Some(0));
+    }
+
+    #[test]
+    fn crumb_click_navigates_to_ancestor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let inner = dir.path().join("adir");
+        app.cwd = inner.clone();
+        app.reload_listing();
+        let n = crate::ui::chrome::crumb_segments(&inner).len();
+        app.hits.push(Rect::new(0, 30, 5, 1), Target::Crumb(n - 2));
+        app.on_mouse(press(1, 30));
+        assert_eq!(app.cwd, dir.path());
+        // Clicking the current (last) segment is a no-op.
+        app.hits.push(Rect::new(6, 30, 5, 1), Target::Crumb(n - 2));
+        app.on_mouse(press(7, 30));
+        assert_eq!(app.cwd, dir.path());
+    }
+
+    #[test]
+    fn back_returns_to_previous_dir_and_forward_redoes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let sub = dir.path().join("adir");
+        app.navigate_to(sub.clone());
+        assert_eq!(app.history, vec![dir.path().to_path_buf()]);
+        app.go_back();
+        assert_eq!(app.cwd, dir.path());
+        assert!(app.history.is_empty(), "going back does not push history");
+        assert_eq!(app.forward, vec![sub.clone()]);
+        app.go_forward();
+        assert_eq!(app.cwd, sub);
+        assert_eq!(app.history, vec![dir.path().to_path_buf()]);
+        assert!(app.forward.is_empty());
+        // A fresh navigation drops the forward stack.
+        app.go_back();
+        assert_eq!(app.forward.len(), 1);
+        app.navigate_to(sub);
+        assert!(app.forward.is_empty());
+    }
+
+    #[test]
+    fn back_and_forward_with_empty_stacks_are_noops() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.go_back();
+        app.go_forward();
+        assert_eq!(app.cwd, dir.path());
+    }
+
+    #[test]
+    fn history_is_capped_at_100() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let sub = dir.path().join("adir");
+        for i in 0..250 {
+            app.navigate_to(if i % 2 == 0 { sub.clone() } else { dir.path().to_path_buf() });
+        }
+        assert_eq!(app.history.len(), 100);
+        for _ in 0..250 {
+            app.go_back();
+        }
+        assert_eq!(app.forward.len(), 100);
+    }
+
+    #[test]
+    fn hover_change_sets_dirty_but_same_target_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.needs_redraw = false;
+        let mv = |col, row| ev(MouseEventKind::Moved, col, row, KeyModifiers::NONE);
+        app.on_mouse(mv(3, 1));
+        assert_eq!(app.hover, Some(Target::Row(1)));
+        assert!(app.needs_redraw);
+        app.needs_redraw = false;
+        app.on_mouse(mv(5, 1));
+        assert!(!app.needs_redraw, "same target must not redraw");
+        app.on_mouse(mv(5, 2));
+        assert!(app.needs_redraw);
+    }
+
+    #[test]
+    fn modal_overlay_ignores_click_and_hover() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.mode = Mode::Help;
+        app.needs_redraw = false;
+        app.on_mouse(ev(MouseEventKind::Moved, 3, 2, KeyModifiers::NONE));
+        assert_eq!(app.hover, None);
+        assert!(!app.needs_redraw);
+        app.on_mouse(press(3, 2));
+        assert_eq!(app.cursor, 0);
+        app.on_mouse(ev(MouseEventKind::ScrollDown, 3, 2, KeyModifiers::NONE));
+        assert_eq!(app.cursor, 0);
+        assert!(matches!(app.mode, Mode::Help));
+    }
+
+    #[test]
+    fn toolbar_buttons_run_their_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let sub = dir.path().join("adir");
+        app.navigate_to(sub.clone());
+        let btn = |app: &mut App, b, x| {
+            app.hits.push(Rect::new(x, 40, 1, 1), Target::Toolbar(b));
+            app.on_mouse(press(x, 40));
+        };
+        btn(&mut app, ToolbarBtn::Up, 0);
+        assert_eq!(app.cwd, dir.path());
+        btn(&mut app, ToolbarBtn::Back, 1);
+        assert_eq!(app.cwd, sub);
+        btn(&mut app, ToolbarBtn::Forward, 2);
+        assert_eq!(app.cwd, dir.path());
+        let before = app.config.ui.view_mode;
+        btn(&mut app, ToolbarBtn::View, 3);
+        assert_ne!(app.config.ui.view_mode, before);
+        let before = app.config.ui.layout_mode;
+        btn(&mut app, ToolbarBtn::Layout, 4);
+        assert_ne!(app.config.ui.layout_mode, before);
+        btn(&mut app, ToolbarBtn::Theme, 5);
+        assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some("refreshed"));
+        btn(&mut app, ToolbarBtn::NewFolder, 6);
+        assert!(matches!(app.mode, Mode::Prompt(PromptKind::Mkdir, _)));
+    }
+
+    #[test]
+    fn sidebar_click_focuses_sidebar_and_navigates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.hits.push(Rect::new(30, 0, 10, 1), Target::SidebarItem(0));
+        app.on_mouse(press(31, 0));
+        assert!(app.sidebar_focused);
+        assert_eq!(app.sidebar_cursor, 0);
+    }
+
+    #[test]
+    fn scrollbar_and_other_targets_do_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.hits.push(Rect::new(50, 0, 1, 10), Target::Scrollbar(ScrollTarget::List));
+        app.on_mouse(press(50, 3));
+        assert_eq!(app.cursor, 0);
+    }
+
+    fn draw_app(app: &mut App, w: u16, h: u16) -> (ratatui::Terminal<ratatui::backend::TestBackend>, Rect) {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let panes = crate::ui::layout::compute(
+            Rect::new(0, 0, w, h),
+            app.config.ui.sidebar_width_pct,
+            app.config.ui.preview_width_pct,
+            app.config.ui.layout_mode,
+            app.config.ui.toolbar,
+        );
+        let inner = ratatui::widgets::Block::default().borders(ratatui::widgets::Borders::ALL).inner(panes.filelist);
+        (term, inner)
+    }
+
+    fn fresh_hits_app(dir: &tempfile::TempDir) -> App {
+        let mut app = test_app(dir);
+        app.hits.clear();
+        app.config.ui.layout_mode = crate::config::LayoutMode::default();
+        app.preview_content = PreviewContent::Unavailable("test".to_string());
+        app
+    }
+
+    #[test]
+    fn grid_view_records_row_hits_per_cell() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = fresh_hits_app(&dir);
+        app.config.ui.view_mode = crate::config::ViewMode::Grid;
+        let (_t, inner) = draw_app(&mut app, 160, 40);
+        let cols = (inner.width / 20).max(1);
+        for k in 0..app.visible_entries().len() as u16 {
+            let x = inner.x + (k % cols) * 20;
+            let y = inner.y + (k / cols) * 2;
+            assert_eq!(app.hits.at(x + 1, y), Some(Target::Row(k as usize)), "cell {k} top");
+            assert_eq!(app.hits.at(x + 1, y + 1), Some(Target::Row(k as usize)), "cell {k} name row");
+        }
+    }
+
+    #[test]
+    fn tree_view_records_row_hits_skipping_peeked_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = fresh_hits_app(&dir);
+        std::fs::write(dir.path().join("adir").join("f1"), b"x").unwrap();
+        std::fs::write(dir.path().join("adir").join("f2"), b"x").unwrap();
+        app.config.ui.view_mode = crate::config::ViewMode::Tree;
+        app.tree_expanded = Some(dir.path().join("adir"));
+        let i = index_of(&app, "adir");
+        assert_eq!(i, 0);
+        let (_t, inner) = draw_app(&mut app, 160, 40);
+        assert_eq!(app.hits.at(inner.x + 2, inner.y), Some(Target::Row(0)));
+        assert_ne!(app.hits.at(inner.x + 2, inner.y + 1), Some(Target::Row(1)));
+        assert_ne!(app.hits.at(inner.x + 2, inner.y + 2), Some(Target::Row(1)));
+        assert_eq!(app.hits.at(inner.x + 2, inner.y + 3), Some(Target::Row(1)));
+        assert_eq!(app.hits.at(inner.x + 2, inner.y + 4), Some(Target::Row(2)));
+    }
+
+    #[test]
+    fn list_view_records_blank_target_below_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = fresh_hits_app(&dir);
+        let (_t, inner) = draw_app(&mut app, 160, 40);
+        assert_eq!(app.hits.at(inner.x + 2, inner.y + 20), Some(Target::ListBlank));
+    }
+
+    #[test]
+    fn filelist_keeps_accent_border_when_sidebar_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = fresh_hits_app(&dir);
+        app.config.ui.layout_mode = crate::config::LayoutMode::NoSidebar;
+        app.sidebar_focused = true;
+        let (term, inner) = draw_app(&mut app, 160, 40);
+        let cell = &term.backend().buffer()[(inner.x - 1, inner.y - 1)];
+        assert_eq!(cell.fg, app.theme.accent);
+    }
+
+    #[test]
+    fn hovered_row_uses_hover_bg_but_cursor_row_keeps_selection_bg() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = fresh_hits_app(&dir);
+        let (_t, inner) = draw_app(&mut app, 160, 40);
+        app.hover = Some(Target::Row(2));
+        let (term, _) = draw_app(&mut app, 160, 40);
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(inner.x + 1, inner.y + 2)].bg, app.theme.hover_bg);
+        assert_eq!(buf[(inner.x + 1, inner.y)].bg, app.theme.selection_bg);
     }
 }

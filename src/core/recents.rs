@@ -63,6 +63,12 @@ impl Recents {
         }
     }
 
+    /// Test constructor: empty list persisted to an explicit file.
+    #[cfg(test)]
+    pub fn at(max: usize, state_file: PathBuf) -> Self {
+        Self { paths: VecDeque::new(), max, state_file }
+    }
+
     /// Push a new path to the front of the list.
     ///
     /// Deduplicates: if the path is already present it is moved to the front.

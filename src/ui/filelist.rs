@@ -50,7 +50,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if !app.sidebar_focused { theme.accent } else { theme.border_muted }))
+        .border_style(Style::default().fg(if !(app.sidebar_focused && app.sidebar_visible) { theme.accent } else { theme.border_muted }))
         .title(Line::from(title_spans))
         .style(Style::default().bg(theme.bg).fg(theme.fg));
 
@@ -66,6 +66,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {
         return;
     }
 
+    // Whole list area is a blank target; row/cell regions pushed later win.
+    hits.push(inner, Target::ListBlank);
+
     let entries = app.visible_entries();
     if entries.is_empty() {
         let msg = if app.filter.is_empty() { "(empty directory)" } else { "(no matches)" };
@@ -80,8 +83,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {
         ViewMode::List => render_table(frame, inner, app, theme, &entries, TableStyle::List, hits),
         ViewMode::Compact => render_table(frame, inner, app, theme, &entries, TableStyle::Compact, hits),
         ViewMode::Detailed => render_table(frame, inner, app, theme, &entries, TableStyle::Detailed, hits),
-        ViewMode::Grid => render_grid(frame, inner, app, theme, &entries),
-        ViewMode::Tree => render_tree(frame, inner, app, theme, &entries),
+        ViewMode::Grid => render_grid(frame, inner, app, theme, &entries, hits),
+        ViewMode::Tree => render_tree(frame, inner, app, theme, &entries, hits),
         ViewMode::Columns => render_columns(frame, inner, app, theme, &entries, hits),
     }
 }
@@ -176,6 +179,9 @@ fn render_table(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entrie
     for i in 0..(end - start) {
         hits.push(Rect::new(inner.x, inner.y + i as u16, inner.width, 1), Target::Row(start + i));
     }
+    // The scrollbar rides on the right border of the list pane.
+    let bar = Rect::new(inner.x + inner.width, inner.y, 1, inner.height);
+    crate::ui::chrome::scrollbar(frame, bar, entries.len(), start, visible_height, theme);
 
     let rows: Vec<Row> = entries[start..end]
         .iter()
@@ -184,8 +190,11 @@ fn render_table(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entrie
             let real_idx = start + i;
             row_for_entry(
                 entry,
-                real_idx == app.cursor,
-                app.selected.contains(&entry.path),
+                RowState {
+                    is_cursor: real_idx == app.cursor,
+                    is_selected: app.selected.contains(&entry.path),
+                    is_hovered: app.hover == Some(Target::Row(real_idx)),
+                },
                 theme,
                 app.config.ui.show_icons,
                 &style,
@@ -208,14 +217,22 @@ fn render_table(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entrie
     frame.render_widget(table, inner);
 }
 
-fn row_for_entry<'a>(
-    entry: &Entry,
+/// Per-row highlight state.
+#[derive(Clone, Copy)]
+struct RowState {
     is_cursor: bool,
     is_selected: bool,
+    is_hovered: bool,
+}
+
+fn row_for_entry<'a>(
+    entry: &Entry,
+    state: RowState,
     theme: &Theme,
     show_icons: bool,
     style: &TableStyle,
 ) -> Row<'a> {
+    let RowState { is_cursor, is_selected, is_hovered } = state;
     let name_color = entry_color(entry, theme);
     let marker = if is_selected { "\u{2713} " } else { "  " };
     let name_span = format!("{marker}{}", display_with_icon(entry, show_icons));
@@ -223,6 +240,8 @@ fn row_for_entry<'a>(
     let mut row_style = Style::default().fg(name_color);
     if is_cursor {
         row_style = row_style.bg(theme.selection_bg).add_modifier(Modifier::BOLD);
+    } else if is_hovered {
+        row_style = row_style.bg(theme.hover_bg);
     }
     if is_selected {
         row_style = row_style.add_modifier(Modifier::ITALIC);
@@ -249,7 +268,7 @@ fn row_for_entry<'a>(
 const GRID_CELL_WIDTH: u16 = 20;
 const GRID_CELL_HEIGHT: u16 = 2;
 
-fn render_grid(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entries: &[&Entry]) {
+fn render_grid(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entries: &[&Entry], hits: &mut HitMap) {
     let cols = (inner.width / GRID_CELL_WIDTH).max(1) as usize;
     let visible_rows = (inner.height / GRID_CELL_HEIGHT).max(1) as usize;
     let total_rows = entries.len().div_ceil(cols);
@@ -275,12 +294,16 @@ fn render_grid(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entries
                 continue;
             }
             let entry = entries[idx];
+            hits.push(*cell_area, Target::Row(idx));
             render_grid_cell(
                 frame,
                 *cell_area,
                 entry,
-                idx == app.cursor,
-                app.selected.contains(&entry.path),
+                RowState {
+                    is_cursor: idx == app.cursor,
+                    is_selected: app.selected.contains(&entry.path),
+                    is_hovered: app.hover == Some(Target::Row(idx)),
+                },
                 theme,
                 app.config.ui.show_icons,
             );
@@ -292,15 +315,17 @@ fn render_grid_cell(
     frame: &mut Frame,
     area: Rect,
     entry: &Entry,
-    is_cursor: bool,
-    is_selected: bool,
+    state: RowState,
     theme: &Theme,
     show_icons: bool,
 ) {
+    let RowState { is_cursor, is_selected, is_hovered } = state;
     let color = entry_color(entry, theme);
     let mut style = Style::default().fg(color);
     if is_cursor {
         style = style.bg(theme.selection_bg).add_modifier(Modifier::BOLD);
+    } else if is_hovered {
+        style = style.bg(theme.hover_bg);
     }
     if is_selected {
         style = style.add_modifier(Modifier::ITALIC);
@@ -332,17 +357,25 @@ fn truncate_chars(s: &str, max: usize) -> String {
 // Tree (inline peek of one expanded directory)
 // ---------------------------------------------------------------------------
 
-fn render_tree(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entries: &[&Entry]) {
+fn render_tree(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entries: &[&Entry], hits: &mut HitMap) {
     let visible_height = inner.height as usize;
     let (start, end) = scroll_window(app.cursor, entries.len(), visible_height);
 
     let mut rows: Vec<Row> = Vec::new();
     for (i, entry) in entries[start..end].iter().enumerate() {
         let real_idx = start + i;
+        // Every table row is one line tall, so the row count so far is the
+        // screen offset; peeked children push later entries down.
+        if rows.len() < visible_height {
+            hits.push(Rect::new(inner.x, inner.y + rows.len() as u16, inner.width, 1), Target::Row(real_idx));
+        }
         rows.push(row_for_entry(
             entry,
-            real_idx == app.cursor,
-            app.selected.contains(&entry.path),
+            RowState {
+                is_cursor: real_idx == app.cursor,
+                is_selected: app.selected.contains(&entry.path),
+                is_hovered: app.hover == Some(Target::Row(real_idx)),
+            },
             theme,
             app.config.ui.show_icons,
             &TableStyle::List,
