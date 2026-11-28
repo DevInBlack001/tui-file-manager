@@ -146,12 +146,16 @@ max_entries = 50
 
 All paths accept `~/` or `$HOME/` prefixes; nothing is ever hardcoded to a specific user.
 
+## Documentation
+
+See [docs/README.md](docs/README.md) for architecture, security, testing and known gaps.
+
 ## Security
 
 - No copy/move ever happens in-process; every transfer goes through `ftctl` with an explicit argument list.
 - Sensitive stat operations use `symlink_metadata`, which reports on the symlink itself, and symlink sources are validated against `$HOME` before being handed to `ftctl`.
 - All preview and config reads are size-capped, and no external tool is ever invoked through a shell or a bare, `$PATH`-searched name.
-- No subprocess fim spawns is ever allowed to query the terminal directly; see [TERMINAL_GRAPHICS.md](TERMINAL_GRAPHICS.md) for why that specific class of bug matters here.
+- No subprocess fim spawns is ever allowed to query the terminal directly; see [terminal-graphics.md](docs/terminal-graphics.md) for why that specific class of bug matters here.
 
 ## License
 

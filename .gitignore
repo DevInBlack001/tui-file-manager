@@ -32,3 +32,7 @@ lcov.info
 
 # Benchmark artifacts
 criterion/
+
+# Local brainstorming and design scratch (superpowers workflow)
+docs/superpowers/
+.superpowers/

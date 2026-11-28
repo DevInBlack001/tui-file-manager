@@ -1,0 +1,208 @@
+# Architecture
+
+fim is a single Rust binary (`src/main.rs`) built on ratatui and crossterm.
+The UI thread only draws and handles keys. Anything that can block (a
+subprocess, `statvfs` on a stalled mount, a daemon query) runs on a short
+lived thread and reports back over a channel.
+
+## Module Map
+
+```
+src/
+  main.rs       terminal setup, event loop, graphics sync, foreground programs
+  app.rs        App state, Mode enum, Action enum, all key handling
+  ui/           ratatui drawing, no state of its own
+  core/         domain logic: entries, listings, mounts, transfers, bookmarks
+  fs/           filesystem and OS helpers: ops, trash, MIME, XDG, .desktop apps
+  preview/      background preview renderer, one module per content kind
+  theme/        Theme palette and its loaders
+  config/       Config structs and config.toml loading
+```
+
+### main.rs
+
+Parses `--version` and `--help`, installs a panic hook that leaves raw mode
+and the alternate screen, loads the config and XDG dirs, builds `App`, then
+runs the loop in `run()`.
+
+Each loop iteration calls `poll_preview`, `poll_background`, `expire_status`,
+`maybe_poll_job_status` and `maybe_poll_mounts` on `App`, draws a frame, calls
+`sync_preview_graphics`, then waits up to `POLL_INTERVAL` (150 ms) for an
+event. Only `Event::Key` and `Event::Resize` do anything. Mouse events fall
+into the `_ => {}` arm (see [known-gaps.md](known-gaps.md)).
+
+`sync_preview_graphics` writes real Kitty or Sixel image bytes straight to the
+terminal at `app.preview_area` plus one cell (inside the border), bypassing
+ratatui's buffer. It only writes when the focused path or the pane rectangle
+changed, and it clears the previous image first. In disks layout it treats the
+preview as absent. The reasoning is in [terminal-graphics.md](terminal-graphics.md).
+
+`run_foreground` handles `Action::RunForeground`: it restores the terminal,
+runs the program with `Command::status()`, rebuilds the terminal, clears it
+and forgets the shown graphic.
+
+### app.rs
+
+Owns all state: current directory and listing, cursor, selection, clipboard,
+sidebar, config, `Theme`, the `Previewer`, the `TransferClient`, tracked
+transfer jobs and the status message.
+
+`Action` is what `App` hands back to `main.rs` for things it cannot do because
+it does not own the terminal: `None`, `Quit`, and `RunForeground(PathBuf,
+Vec<String>)`.
+
+`Mode` selects how `on_key` interprets input:
+
+| Mode | Purpose |
+|------|---------|
+| `Normal` | Browsing |
+| `Search` | Incremental filter |
+| `GotoPath(Input)` | Jump to a typed path |
+| `Prompt(PromptKind, Input)` | Rename, mkdir, touch, symlink target and name, open with, send remote, compress |
+| `ConfirmDelete(String)` | Permanent delete confirmation |
+| `ConfirmInstallEditor` | Offer `sudo pacman -S neovim` when `nvim` is missing |
+| `Help` | Help overlay, any key closes it |
+| `OpenWithPicker { apps, selected }` | App list from `.desktop` files |
+| `Trash { items, selected, marked }` | Trash browser |
+
+`on_key` ignores non press events, takes the current mode out with
+`std::mem::replace` (leaving `Normal`), and dispatches to a per mode handler.
+A handler that stays in its mode puts the mode back. `Input` is the shared
+single line editor used by every text mode.
+
+Background results arrive as `BgMsg` values (`Jobs`, `Mounts`, `Mtp`,
+`Enqueued`, `Compressed`) through an mpsc channel that `poll_background`
+drains each frame.
+
+### ui/
+
+Pure rendering from `&App`. `mod.rs` is the `draw` entry point (three panes,
+status bar, help overlay). `layout.rs` splits the area per `LayoutMode`.
+`sidebar.rs`, `filelist.rs` (list, compact, detailed, grid, tree and columns
+views), `preview.rs` (content plus stats pane), `disks.rs` (usage bars),
+`statusbar.rs` and `prompt.rs` (inline input line inside the status bar row)
+draw the pieces. `ansi.rs` parses SGR colour from `bat` and `chafa` output
+into ratatui spans and drops every other escape sequence whole.
+
+### core/
+
+- `entry.rs`: `Entry` built from `symlink_metadata`, with owner and group
+  names looked up in `/etc/passwd` and `/etc/group` under a size cap.
+- `listing.rs`: directory read, sort and filter.
+- `clipboard.rs`: cut or copy intent plus the paths. It does not paste; `app.rs`
+  does that through `TransferClient`.
+- `transfer.rs`: the `ftctl` client (below).
+- `mounts.rs`: removable, network and phone mounts from `/proc/self/mounts`
+  and the gvfs directory, plus `gio mount -li` driven MTP auto mount and
+  eject.
+- `diskspace.rs`: `statvfs` totals for the sidebar and the disks panel.
+- `bookmarks.rs`: sidebar sections from XDG dirs and config.
+- `recents.rs`: recent paths persisted as JSON under the XDG state dir
+  (`tui-fm/recents.json`).
+
+### fs/
+
+- `ops.rs`: rename, mkdir, touch, symlink, trash (`trash-put`), compress
+  (`zip` or `tar`), `spawn_detached` and `resolve_bin`.
+- `trash.rs`: reads and restores freedesktop trash items, no subprocess.
+- `mime.rs`: extension lookup via `mime_guess`, then `/usr/bin/file` or
+  `/bin/file` only when the extension is inconclusive.
+- `desktop_apps.rs`: `.desktop` discovery for the Open With picker and
+  `Exec=` field expansion.
+- `xdg.rs`: user directory resolution.
+
+### preview/
+
+See [Preview Pipeline](#preview-pipeline).
+
+### theme/ and config/
+
+See [Theme Loading](#theme-loading). `config/mod.rs` defines `Config` and its
+sections (`UiConfig`, `PreviewConfig`, `ThemeConfig`, `BookmarksConfig`,
+`TransferConfig`, `RecentsConfig`) and `load_or_default`. `config/loader.rs` is
+a one line stub.
+
+## Data Flow: Key to Action to Subprocess
+
+```
+crossterm Event::Key
+   -> main.rs run(): app.on_key(key)
+      -> per mode handler in app.rs (handle_normal_key, handle_prompt_key, ...)
+         -> in process work (cursor, selection, sort, mode change)
+         -> or one of:
+              std::thread::spawn -> BgMsg over mpsc -> poll_background
+              ops::spawn_detached(resolved bin, args)    (xdg-open, open with)
+              return Action::RunForeground(bin, args)    (editor, sudo pacman)
+   -> main.rs matches the returned Action
+```
+
+Every external program is resolved to an absolute path first (`resolve_bin`
+in `fs/ops.rs`, `resolve_command_line` in `app.rs`) and started with an
+argument list. See [security.md](security.md).
+
+## Transfers Through ftctl
+
+fim never copies, moves or extracts in process. Paste, move, send to remote
+(`u`) and extract go to the `ftctl` plugin's daemon via `core/transfer.rs`.
+Compress does too when `ftctl` is available; otherwise `ops::compress` runs
+`zip` or `tar` on a background thread.
+
+1. `TransferClient::new` resolves `ftctl` once: the `[transfer] ftctl_path`
+   config value, then `$TFM_FTCTL_PATH`, then `~/.local/bin/ftctl`, then a
+   manual walk of `$PATH`.
+2. `app.rs` `spawn_enqueue` runs `TransferClient::enqueue` on a thread and
+   later receives `BgMsg::Enqueued`.
+3. `enqueue` maps the mode to `--copy`, `--move`, `--compress` or `--extract`,
+   calls `validate_sources` (symlink escape check), builds
+   `ftctl enqueue <flag> <dest> -- <sources...>` as an argument list, and runs
+   it through `run_with_timeout` (10 s, stdin null, stdout and stderr piped).
+   The reply is JSON with the job `id`.
+4. Job status does not spawn `ftctl`. `list_jobs` connects to
+   `$XDG_RUNTIME_DIR/filetransferd/ctl.sock`, sends
+   `{"cmd":"list","args":{}}`, and reads one line capped at 2 MiB with 5 s
+   timeouts. Polling never starts the daemon.
+5. `maybe_poll_job_status` in `app.rs` polls every 2 s, or every 700 ms while
+   fim is tracking jobs, one in flight at a time. `apply_jobs` folds the result
+   into the focused entry job, the status bar summary and finished notices.
+   `JobRecord::pct` derives a percentage from `bytesDone` and `bytesTotal` and
+   returns `None` until the total is positive.
+
+## Preview Pipeline
+
+`App::request_preview` sends a `PreviewRequest` (path, pane size, line and byte
+caps, video thumbnail flag) to `Previewer`. The channel holds one request, and
+`try_send` drops a request when the worker is busy, so fast scrolling never
+queues work. One worker thread detects truecolor, graphics format and
+multiplexer passthrough once, then loops over requests and sends back
+`(PathBuf, PreviewContent)`. `poll_preview` keeps a result only if its path
+still matches the focused entry.
+
+`render_preview` in `preview/mod.rs` picks a renderer in this order:
+
+1. Directory: `directory.rs` (counts and size from `symlink_metadata`).
+2. By extension: document, disc image, archive, torrent and `.ovpn` files get
+   a glyph from `glyph.rs`, never their content.
+3. `is_ssh_key_file`: a bounded first 64 byte read, glyph on a key header.
+4. `fs::mime::detect`, then text (`text.rs`, `bat`), image (`image.rs`,
+   `chafa`), video (`video.rs`, `ffmpegthumbnailer` then chafa, only when
+   `video_thumbs` is set), PDF (`pdf.rs`, `pdftotext`), else hex (`hex.rs`).
+
+`PreviewContent` variants are `Text`, `AnsiText`, `ChafaLines`, `HexDump`,
+`RawGraphics`, `Glyph`, `DirSummary`, `Unavailable` and `Loading`. Only
+`RawGraphics` reaches the terminal outside ratatui (see main.rs above).
+
+## Theme Loading
+
+`theme::load(&ThemeSource)` runs at startup and on `R` or `F5` (`App::refresh`).
+`ThemeSource::Builtin` returns `fallback_theme()`. `Path(p)` loads that file
+and falls back to the builtin palette on failure. `Auto` tries, in order:
+
+1. `$XDG_STATE_HOME/omarchy/current/theme/colors.toml`
+2. `$XDG_CONFIG_HOME/omarchy/shell.toml`
+3. pywal's `~/.cache/wal/colors.json` (`pywal.rs`)
+4. the builtin palette
+
+Files that are symlinks or not regular files are skipped. Loading never writes
+to stderr because it can run while the TUI owns the screen. `Theme` is a plain
+struct of `ratatui::style::Color` fields; UI code reads colours from it and
+never uses colour literals.

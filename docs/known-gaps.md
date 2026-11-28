@@ -1,0 +1,62 @@
+# Known Gaps
+
+Limitations confirmed by reading the code or from testing against a real
+system. Items carried over from the historical [status.md](status.md) are
+marked.
+
+## Mouse Is Not Wired Up
+
+fim has no mouse support. `src/main.rs` never enables mouse capture (it only
+calls `DisableMouseCapture` when restoring the terminal), the event loop
+matches `Event::Key` and `Event::Resize` and ignores everything else, and
+`src/app.rs` has no mouse handling. The "or click" wording for sidebar jumps
+in [build-plan.md](build-plan.md) was never implemented; the sidebar is
+reached by keyboard (`1` to `9`). Carried over from status.md.
+
+## No Byte Progress for rsync Copies
+
+fim's job panel shows no percentage for copies the daemon runs with rsync. The
+daemon reports `bytesDone` as 0 and `bytesTotal` as -1 for those jobs, and
+`JobRecord::pct` in `src/core/transfer.rs` returns `None` whenever `bytesTotal`
+is not positive. The job state is still shown, only the percentage is absent.
+The fix belongs in the transfer daemon.
+
+## ftctl Isolation From /tmp
+
+The transfer daemon appears to run with systemd `PrivateTmp` or similar
+isolation. `ftctl enqueue` against a source under `/tmp` fails with "source does
+not exist" even though the file is there, while jobs under `$HOME` and
+`/run/media/...` succeed. Test paste, copy and move against real home
+directory paths. Carried over from status.md; the cause was inferred from
+behaviour and not confirmed in the daemon's unit file.
+
+## Custom Theme Path Is Lightly Tested
+
+`[theme] source = "path"` is implemented (`ThemeSource::Path` in
+`src/theme/mod.rs`, with a fall back to the builtin palette when the file
+fails to load or is a symlink) but has no unit test and was checked only by
+reading the code. It needs a live test with a real custom theme file. Carried
+over from status.md.
+
+## Terminal Graphics Need a Real Screen
+
+The graphics path is verified at the byte level (Kitty and Sixel output, tmux
+passthrough wrapping), but on screen sizing, clearing and stacking behaviour
+can only be confirmed in a real terminal on the user's own machine. Carried
+over from status.md; see [terminal-graphics.md](terminal-graphics.md).
+
+## Test Coverage
+
+There are no unit tests for `core/transfer.rs`, `config` parsing, the theme
+loaders, key handling beyond the `Input` editor, or any preview renderer other
+than hex. See [testing.md](testing.md).
+
+## Smaller Items
+
+- `src/config/loader.rs` is a one line stub ("implemented in a later phase");
+  config loading lives in `src/config/mod.rs`.
+- "Open with" command lines and `.desktop` `Exec=` lines split on whitespace
+  only, so quoted arguments are not supported (`resolve_command_line` in
+  `src/app.rs`, `resolve_desktop_exec` in `src/fs/desktop_apps.rs`).
+- Symlink checks on previews use `is_symlink()` followed by an open, not
+  `O_NOFOLLOW`, leaving a narrow race window (see [security.md](security.md)).
