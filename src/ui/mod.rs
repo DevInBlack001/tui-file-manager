@@ -4,6 +4,7 @@
 pub mod ansi;
 pub mod disks;
 pub mod filelist;
+pub mod hit;
 pub mod layout;
 pub mod preview;
 pub mod prompt;
@@ -98,11 +99,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     );
 
     app.preview_area = panes.preview;
+    let mut hits = std::mem::take(&mut app.hits);
+    hits.clear();
 
     if panes.sidebar.width > 0 && panes.sidebar.height > 0 {
-        sidebar::render(frame, panes.sidebar, app);
+        sidebar::render(frame, panes.sidebar, app, &mut hits);
     }
-    filelist::render(frame, panes.filelist, app);
+    filelist::render(frame, panes.filelist, app, &mut hits);
     if panes.preview.width > 0 && panes.preview.height > 0 {
         if app.config.ui.layout_mode == crate::config::LayoutMode::Disks {
             disks::render(frame, panes.preview, &app.theme);
@@ -111,7 +114,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             preview::render_stats(frame, panes.stats, app);
         }
     }
-    statusbar::render(frame, panes.status, app);
+    statusbar::render(frame, panes.status, app, &mut hits);
 
     if matches!(app.mode, Mode::Help) {
         render_help(frame, area, app);
@@ -122,6 +125,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let Mode::Trash { items, selected, marked } = &app.mode {
         render_trash(frame, area, app, items, *selected, marked);
     }
+    app.hits = hits;
 }
 
 fn render_open_with_picker(frame: &mut Frame, area: Rect, app: &App, apps: &[crate::fs::desktop_apps::DesktopApp], selected: usize) {

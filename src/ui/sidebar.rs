@@ -9,6 +9,7 @@ use ratatui::Frame;
 use crate::core::bookmarks::Bookmark;
 use crate::theme::Theme;
 use crate::app::App;
+use crate::ui::hit::{HitMap, Target};
 
 /// Render settings shared by every bookmark line in one frame, bundled to
 /// keep `bookmark_line`'s argument count sane.
@@ -18,7 +19,7 @@ struct SidebarStyle<'a> {
     show_icons: bool,
 }
 
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+pub fn render(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {
     let theme = &app.theme;
     let block = Block::default()
         .borders(Borders::ALL)
@@ -33,6 +34,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let mut idx = 1u8;
     let mut flat_pos = 0usize;
     let mut current_line: usize = 0;
+    // (line index, flat index) of each bookmark line, for hit regions.
+    let mut item_lines: Vec<(usize, usize)> = Vec::new();
 
     let row_gap = app.config.ui.sidebar_row_spacing;
 
@@ -47,6 +50,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         if is_current || has_cursor {
             current_line = lines.len();
         }
+        item_lines.push((lines.len(), flat_pos));
         lines.push(bookmark_line(bm, is_current, has_cursor, idx, &style));
         for _ in 0..row_gap {
             lines.push(Line::from(""));
@@ -64,6 +68,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             if is_current || has_cursor {
                 current_line = lines.len();
             }
+            item_lines.push((lines.len(), flat_pos));
             lines.push(bookmark_line(bm, is_current, has_cursor, idx, &style));
             for _ in 0..row_gap {
                 lines.push(Line::from(""));
@@ -82,6 +87,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             if is_current || has_cursor {
                 current_line = lines.len();
             }
+            item_lines.push((lines.len(), flat_pos));
             lines.push(bookmark_line(bm, is_current, has_cursor, idx, &style));
             for _ in 0..row_gap {
                 lines.push(Line::from(""));
@@ -100,6 +106,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             if is_current || has_cursor {
                 current_line = lines.len();
             }
+            item_lines.push((lines.len(), flat_pos));
             lines.push(bookmark_line(bm, is_current, has_cursor, idx, &style));
             for _ in 0..row_gap {
                 lines.push(Line::from(""));
@@ -119,6 +126,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         let max_start = lines.len() - visible;
         current_line.saturating_sub(visible / 2).min(max_start)
     };
+
+    for (line, flat) in item_lines {
+        if line >= scroll_y && line - scroll_y < visible {
+            hits.push(Rect::new(inner.x, inner.y + (line - scroll_y) as u16, inner.width, 1), Target::SidebarItem(flat));
+        }
+    }
 
     frame.render_widget(Paragraph::new(lines).scroll((scroll_y as u16, 0)), inner);
 }

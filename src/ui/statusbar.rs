@@ -8,11 +8,12 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::App;
+use crate::ui::hit::HitMap;
 use crate::ui::prompt;
 
 const HINTS: &str = "[c]opy [x]cut [p]aste [d]trash [T]rash bin [Z]ip e[X]tract [D]elete [r]ename [n]ewdir [t]ouch [/]search [g]oto [?]help [q]uit";
 
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+pub fn render(frame: &mut Frame, area: Rect, app: &App, _hits: &mut HitMap) {
     let theme = &app.theme;
 
     let line: Line = if let Some(l) = prompt::line(app, theme) {

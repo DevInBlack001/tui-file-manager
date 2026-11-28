@@ -1,0 +1,103 @@
+// ui/hit.rs - Screen hit map: every frame the renderers record which
+// rectangle belongs to which interactive target, and mouse handling looks
+// positions up here instead of re-deriving layout.
+
+use ratatui::layout::Rect;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ToolbarBtn {
+    Back,
+    Forward,
+    Up,
+    NewFolder,
+    View,
+    Layout,
+    Theme,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Divider {
+    Sidebar,
+    Preview,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PopupBtn {
+    Copy,
+    Move,
+    Cancel,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScrollTarget {
+    List,
+    Preview,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    Toolbar(ToolbarBtn),
+    Crumb(usize),
+    Row(usize),
+    SidebarItem(usize),
+    Divider(Divider),
+    MenuItem(usize),
+    PopupButton(PopupBtn),
+    Scrollbar(ScrollTarget),
+    TrashZone,
+    ListBlank,
+}
+
+#[derive(Default, Debug)]
+pub struct HitMap {
+    regions: Vec<(Rect, Target)>,
+}
+
+impl HitMap {
+    pub fn clear(&mut self) {
+        self.regions.clear();
+    }
+
+    pub fn push(&mut self, rect: Rect, target: Target) {
+        self.regions.push((rect, target));
+    }
+
+    /// The target under cell (x, y); the last pushed matching region wins.
+    pub fn at(&self, x: u16, y: u16) -> Option<Target> {
+        self.regions
+            .iter()
+            .rev()
+            .find(|(r, _)| x >= r.x && x < r.x.saturating_add(r.width) && y >= r.y && y < r.y.saturating_add(r.height))
+            .map(|(_, t)| *t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn later_region_wins_on_overlap() {
+        let mut h = HitMap::default();
+        h.push(Rect::new(0, 0, 10, 10), Target::ListBlank);
+        h.push(Rect::new(2, 2, 2, 2), Target::MenuItem(0));
+        assert_eq!(h.at(3, 3), Some(Target::MenuItem(0)));
+        assert_eq!(h.at(8, 8), Some(Target::ListBlank));
+    }
+
+    #[test]
+    fn miss_returns_none() {
+        let mut h = HitMap::default();
+        h.push(Rect::new(0, 0, 10, 10), Target::ListBlank);
+        assert_eq!(h.at(10, 0), None);
+        assert_eq!(h.at(0, 10), None);
+    }
+
+    #[test]
+    fn clear_empties() {
+        let mut h = HitMap::default();
+        h.push(Rect::new(0, 0, 10, 10), Target::ListBlank);
+        h.clear();
+        assert_eq!(h.at(1, 1), None);
+    }
+}

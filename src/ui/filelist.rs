@@ -10,6 +10,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Row, Table};
 use ratatui::Frame;
 
 use crate::app::App;
+use crate::ui::hit::{HitMap, Target};
 use crate::config::ViewMode;
 use crate::core::Entry;
 use crate::theme::Theme;
@@ -19,7 +20,7 @@ use crate::theme::Theme;
 /// the render loop.
 const SIDE_LISTING_CAP: usize = 300;
 
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+pub fn render(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {
     let theme = &app.theme;
 
     let title = if app.viewing_recents {
@@ -75,12 +76,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     match app.config.ui.view_mode {
-        ViewMode::List => render_table(frame, inner, app, theme, &entries, TableStyle::List),
-        ViewMode::Compact => render_table(frame, inner, app, theme, &entries, TableStyle::Compact),
-        ViewMode::Detailed => render_table(frame, inner, app, theme, &entries, TableStyle::Detailed),
+        ViewMode::List => render_table(frame, inner, app, theme, &entries, TableStyle::List, hits),
+        ViewMode::Compact => render_table(frame, inner, app, theme, &entries, TableStyle::Compact, hits),
+        ViewMode::Detailed => render_table(frame, inner, app, theme, &entries, TableStyle::Detailed, hits),
         ViewMode::Grid => render_grid(frame, inner, app, theme, &entries),
         ViewMode::Tree => render_tree(frame, inner, app, theme, &entries),
-        ViewMode::Columns => render_columns(frame, inner, app, theme, &entries),
+        ViewMode::Columns => render_columns(frame, inner, app, theme, &entries, hits),
     }
 }
 
@@ -168,9 +169,12 @@ enum TableStyle {
     Detailed,
 }
 
-fn render_table(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entries: &[&Entry], style: TableStyle) {
+fn render_table(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entries: &[&Entry], style: TableStyle, hits: &mut HitMap) {
     let visible_height = inner.height as usize;
     let (start, end) = scroll_window(app.cursor, entries.len(), visible_height);
+    for i in 0..(end - start) {
+        hits.push(Rect::new(inner.x, inner.y + i as u16, inner.width, 1), Target::Row(start + i));
+    }
 
     let rows: Vec<Row> = entries[start..end]
         .iter()
@@ -382,7 +386,7 @@ fn read_child_names(path: &std::path::Path) -> Vec<String> {
 // Columns (parent | current)
 // ---------------------------------------------------------------------------
 
-fn render_columns(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entries: &[&Entry]) {
+fn render_columns(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entries: &[&Entry], hits: &mut HitMap) {
     let [parent_area, current_area] = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
@@ -394,7 +398,7 @@ fn render_columns(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entr
     let current_inner = divider.inner(current_area);
     frame.render_widget(divider, current_area);
 
-    render_table(frame, current_inner, app, theme, entries, TableStyle::List);
+    render_table(frame, current_inner, app, theme, entries, TableStyle::List, hits);
 }
 
 fn render_parent_column(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {

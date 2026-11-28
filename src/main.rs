@@ -2,16 +2,17 @@ pub mod app;
 pub mod config;
 pub mod core;
 pub mod fs;
+pub mod mouse;
 pub mod preview;
 pub mod theme;
 pub mod ui;
 
 use std::io::{self, Stdout, Write};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::cursor::MoveTo;
-use crossterm::event::{self, DisableMouseCapture, Event};
+use crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, MouseEventKind};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{execute, queue, ExecutableCommand};
 use ratatui::backend::CrosstermBackend;
@@ -20,7 +21,6 @@ use ratatui::Terminal;
 
 use app::{Action, App};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(150);
 /// Kitty graphics protocol: delete all image placements. Safe to send
 /// unconditionally - terminals that don't implement the protocol treat an
 /// unrecognized APC sequence as a no-op.
@@ -73,46 +73,100 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
     let mut graphics_shown: Option<(PathBuf, Rect)> = None;
 
     loop {
-        app.poll_preview();
-        app.poll_background();
-        app.expire_status();
+        let mut dirty = app.poll_preview();
+        dirty |= app.poll_background();
+        dirty |= app.expire_status();
         app.maybe_poll_job_status();
         app.maybe_poll_mounts();
+        if dirty {
+            app.mark_dirty();
+        }
 
-        terminal.draw(|frame| ui::draw(frame, app))?;
-        sync_preview_graphics(terminal, app, &mut graphics_shown)?;
+        if app.needs_redraw {
+            app.needs_redraw = false;
+            terminal.draw(|frame| ui::draw(frame, app))?;
+            sync_preview_graphics(terminal, app, &mut graphics_shown)?;
+        }
 
-        if !event::poll(POLL_INTERVAL)? {
+        if !event::poll(app.next_deadline(Instant::now()))? {
             continue;
         }
 
-        match event::read()? {
-            Event::Key(key) => match app.on_key(key) {
-                Action::None => {}
-                Action::Quit => break,
-                Action::RunForeground(bin, args) => {
-                    run_foreground(terminal, &bin, &args)?;
-                    graphics_shown = None; // the foreground program owned the screen
+        // Handle the first event, then drain whatever else is already
+        // queued. Only the newest pointer move/drag is kept so a burst of
+        // motion costs one redraw.
+        let mut pending = Some(event::read()?);
+        let mut last_motion: Option<Event> = None;
+        while let Some(ev) = pending.take() {
+            let is_motion = matches!(&ev, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)));
+            if is_motion {
+                last_motion = Some(ev);
+            } else {
+                if let Some(m) = last_motion.take() {
+                    if handle_event(terminal, app, m, &mut graphics_shown)? {
+                        return finish(graphics_shown);
+                    }
                 }
-            },
-            Event::Resize(_, _) => {
-                // Next loop iteration redraws against the new frame area;
-                // a changed preview_area is itself enough to trigger a
-                // reblit via sync_preview_graphics's own comparison.
+                if handle_event(terminal, app, ev, &mut graphics_shown)? {
+                    return finish(graphics_shown);
+                }
             }
-            _ => {}
+            if event::poll(Duration::ZERO)? {
+                pending = Some(event::read()?);
+            }
+        }
+        if let Some(m) = last_motion {
+            if handle_event(terminal, app, m, &mut graphics_shown)? {
+                return finish(graphics_shown);
+            }
         }
 
         if app.should_quit {
             break;
         }
     }
+    finish(graphics_shown)
+}
+
+fn finish(graphics_shown: Option<(PathBuf, Rect)>) -> io::Result<()> {
     if graphics_shown.is_some() {
         let mut stdout = io::stdout();
         let _ = stdout.write_all(KITTY_CLEAR_ALL);
         let _ = stdout.flush();
     }
     Ok(())
+}
+
+/// Apply one terminal event to the app. Returns true when the program
+/// should quit. Any event marks the screen dirty.
+fn handle_event(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    ev: Event,
+    graphics_shown: &mut Option<(PathBuf, Rect)>,
+) -> io::Result<bool> {
+    app.mark_dirty();
+    let action = match ev {
+        Event::Key(key) => app.on_key(key),
+        Event::Mouse(m) => app.on_mouse(m),
+        Event::Paste(text) => {
+            app.on_paste(text);
+            Action::None
+        }
+        // A changed preview_area is itself enough to trigger a reblit via
+        // sync_preview_graphics's own comparison.
+        _ => Action::None,
+    };
+    match action {
+        Action::None => {}
+        Action::Quit => return Ok(true),
+        Action::RunForeground(bin, args) => {
+            run_foreground(terminal, &bin, &args)?;
+            *graphics_shown = None; // the foreground program owned the screen
+            app.mark_dirty();
+        }
+    }
+    Ok(app.should_quit)
 }
 
 /// Blit or clear the real terminal-graphics image for the focused entry,
@@ -213,13 +267,15 @@ fn setup_terminal() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     stdout.execute(EnterAlternateScreen)?;
+    stdout.execute(EnableMouseCapture)?;
+    stdout.execute(EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     Terminal::new(backend)
 }
 
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Result<()> {
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture, DisableBracketedPaste)?;
     terminal.show_cursor()
 }
 
@@ -245,7 +301,7 @@ fn install_panic_hook() {
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture, DisableBracketedPaste);
         original(panic_info);
     }));
 }

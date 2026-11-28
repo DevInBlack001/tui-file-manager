@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
 use ratatui::layout::Rect;
 
 use crate::config::{Config, SortKey};
@@ -23,6 +23,7 @@ use crate::fs::trash::{self, TrashError, TrashItem};
 use crate::fs::xdg::XdgDirs;
 use crate::preview::{PreviewContent, Previewer};
 use crate::theme::Theme;
+use crate::ui::hit::{HitMap, Target};
 
 // ---------------------------------------------------------------------------
 // Action - things app.rs cannot do itself because it does not own the
@@ -233,6 +234,16 @@ pub struct App {
 
     pub status: Option<StatusMsg>,
     pub should_quit: bool,
+
+    /// Screen hit regions recorded by the last draw.
+    pub hits: HitMap,
+    /// Set when state changed and the next loop turn must redraw.
+    pub needs_redraw: bool,
+    /// Target under the mouse pointer, if any.
+    pub hover: Option<Target>,
+    pub mouse_pos: (u16, u16),
+    /// True while a drag or animation needs frame-rate redraws.
+    pub animating: bool,
 }
 
 impl App {
@@ -321,6 +332,11 @@ impl App {
             pending_open_path: None,
             status: None,
             should_quit: false,
+            hits: HitMap::default(),
+            needs_redraw: true,
+            hover: None,
+            mouse_pos: (0, 0),
+            animating: false,
         };
         app.request_preview();
         app
@@ -365,12 +381,15 @@ impl App {
 
     /// Drain any pending preview results from the background worker. Cheap;
     /// safe to call every loop iteration.
-    pub fn poll_preview(&mut self) {
+    pub fn poll_preview(&mut self) -> bool {
+        let mut changed = false;
         while let Ok((path, content)) = self.previewer.receiver.try_recv() {
             if Some(&path) == self.preview_path.as_ref() {
                 self.preview_content = content;
+                changed = true;
             }
         }
+        changed
     }
 
     /// Refresh the sidebar's device/disk lists and kick off MTP auto-mount,
@@ -494,8 +513,10 @@ impl App {
 
     /// Apply results delivered by background threads. Called every frame;
     /// never blocks.
-    pub fn poll_background(&mut self) {
+    pub fn poll_background(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(msg) = self.bg_rx.try_recv() {
+            changed = true;
             match msg {
                 BgMsg::Jobs { path, jobs } => {
                     self.job_busy = false;
@@ -538,6 +559,7 @@ impl App {
                 }
             }
         }
+        changed
     }
 
     fn request_preview(&mut self) {
@@ -614,10 +636,63 @@ impl App {
 
     /// Drop a finished status message once it has been visible for `STATUS_TTL`.
     /// Called every frame.
-    pub fn expire_status(&mut self) {
+    pub fn expire_status(&mut self) -> bool {
         if matches!(&self.status, Some(s) if !s.live && s.at.elapsed() >= STATUS_TTL) {
             self.status = None;
+            return true;
         }
+        false
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.needs_redraw = true;
+    }
+
+    /// Mouse bookkeeping: track the pointer and the hovered target, and ask
+    /// for a redraw when the hovered target changes. Click and drag
+    /// behaviours arrive in later tasks.
+    pub fn on_mouse(&mut self, ev: MouseEvent) -> Action {
+        self.mouse_pos = (ev.column, ev.row);
+        let hover = self.hits.at(ev.column, ev.row);
+        if hover != self.hover {
+            self.hover = hover;
+            self.mark_dirty();
+        }
+        Action::None
+    }
+
+    /// Bracketed paste (stub until drag and drop lands).
+    pub fn on_paste(&mut self, _text: String) {}
+
+    /// Time until the loop must wake up even without input.
+    pub fn next_deadline(&self, now: Instant) -> Duration {
+        if self.animating {
+            return Duration::from_millis(16);
+        }
+        // Results from worker threads arrive on channels that cannot wake
+        // the event poll, so check them quickly while any is outstanding.
+        let waiting = self.job_busy
+            || self.mounts_busy
+            || self.mtp_busy
+            || self.tasks_running > 0
+            || matches!(self.preview_content, PreviewContent::Loading);
+        if waiting {
+            return Duration::from_millis(50);
+        }
+        let until = |at: Instant, every: Duration| (at + every).saturating_duration_since(now);
+        let job_every = if self.tracked_jobs.is_empty() { Duration::from_secs(2) } else { Duration::from_millis(700) };
+        let mut d = Duration::from_secs(5)
+            .min(until(self.mounts_poll_at, Duration::from_secs(3)))
+            .min(until(self.mtp_poll_at, Duration::from_secs(5)));
+        if self.transfer.is_available() {
+            d = d.min(until(self.job_poll_at, job_every));
+        }
+        if let Some(s) = &self.status {
+            if !s.live {
+                d = d.min(until(s.at, STATUS_TTL));
+            }
+        }
+        d.max(Duration::from_millis(16))
     }
 
     fn report_op(&mut self, result: OpResult, ok_msg: String) {
