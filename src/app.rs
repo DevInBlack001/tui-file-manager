@@ -159,6 +159,8 @@ const MOUNTS_EVERY: Duration = Duration::from_secs(3);
 const MTP_EVERY: Duration = Duration::from_secs(5);
 const JOB_EVERY_IDLE: Duration = Duration::from_secs(2);
 const JOB_EVERY_ACTIVE: Duration = Duration::from_millis(700);
+/// Longest the loop sleeps with nothing due.
+const IDLE_CEILING: Duration = Duration::from_secs(5);
 
 pub struct StatusMsg {
     pub text: String,
@@ -428,7 +430,7 @@ impl App {
     }
 
     /// Poll the transfer daemon for a job touching the focused entry, at
-    /// most once every 2 seconds, on a background thread (`ftctl list` is a
+    /// most once every 2 s when idle (700 ms while a job is active), on a background thread (`ftctl list` is a
     /// real subprocess and gets slow while a transfer is saturating the disk).
     pub fn maybe_poll_job_status(&mut self) {
         if self.job_busy || !self.transfer.is_available() {
@@ -692,7 +694,7 @@ impl App {
         }
         let until = |at: Instant, every: Duration| (at + every).saturating_duration_since(now);
         let job_every = self.job_every();
-        let mut d = Duration::from_secs(5)
+        let mut d = IDLE_CEILING
             .min(until(self.mounts_poll_at, MOUNTS_EVERY))
             .min(until(self.mtp_poll_at, MTP_EVERY));
         if self.transfer.is_available() {
@@ -1761,22 +1763,27 @@ mod deadline_tests {
     #[test]
     fn detailed_first_row_hit_at_inner_top() {
         use crate::ui::hit::Target;
+        let dir = tempfile::tempdir().unwrap();
+        for n in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(n), b"x").unwrap();
+        }
         let mut app = idle_app();
+        app.cwd = dir.path().to_path_buf();
+        app.reload_listing();
+        assert!(!app.visible_entries().is_empty());
         app.config.ui.view_mode = crate::config::ViewMode::Detailed;
         app.config.ui.layout_mode = crate::config::LayoutMode::default();
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
         term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
-        if app.visible_entries().is_empty() {
-            return;
-        }
         let panes = crate::ui::layout::compute(
             Rect::new(0, 0, 120, 40),
             app.config.ui.sidebar_width_pct,
             app.config.ui.preview_width_pct,
             app.config.ui.layout_mode,
         );
-        let inner_y = panes.filelist.y + 1;
-        let x = panes.filelist.x + 2;
-        assert_eq!(app.hits.at(x, inner_y), Some(Target::Row(0)));
+        let inner = ratatui::widgets::Block::default()
+            .borders(ratatui::widgets::Borders::ALL)
+            .inner(panes.filelist);
+        assert_eq!(app.hits.at(inner.x, inner.y), Some(Target::Row(0)));
     }
 }
