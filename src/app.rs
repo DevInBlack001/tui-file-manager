@@ -254,6 +254,9 @@ pub struct App {
     /// True while a drag or animation needs frame-rate redraws.
     pub animating: bool,
     pub clicks: ClickTracker,
+    /// Entry path of the pending first click; a double click must land on
+    /// the same entry.
+    click_path: Option<PathBuf>,
 
     /// Directories left via `navigate_to`, newest last (capped).
     pub history: Vec<PathBuf>,
@@ -366,6 +369,7 @@ impl App {
             mouse_pos: (0, 0),
             animating: false,
             clicks: ClickTracker::default(),
+            click_path: None,
             history: Vec::new(),
             forward: Vec::new(),
             sidebar_scroll: None,
@@ -733,14 +737,23 @@ impl App {
     }
 
     fn click(&mut self, target: Option<Target>, ev: MouseEvent) {
-        let double = self.clicks.click(ev.column, ev.row, Instant::now());
+        let timed_double = self.clicks.click(ev.column, ev.row, Instant::now());
+        let pending = self.click_path.take();
+        let row_path = match target {
+            Some(Target::Row(i)) => self.visible_entries().get(i).map(|e| e.path.clone()),
+            _ => None,
+        };
+        let double = timed_double && row_path.is_some() && pending == row_path;
+        if !double {
+            self.click_path = row_path;
+        }
         let Some(target) = target else { return };
         match target {
             Target::Row(i) => self.click_row(i, ev.modifiers, double),
             Target::SidebarItem(i) => {
-                self.sidebar_focused = true;
                 self.sidebar_cursor = i;
                 self.jump_to_bookmark(i);
+                self.sidebar_focused = false;
                 self.mark_dirty();
             }
             Target::Crumb(i) => {
@@ -778,7 +791,7 @@ impl App {
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let shift = mods.contains(KeyModifiers::SHIFT);
         if ctrl || shift {
-            let prev = self.cursor;
+            let prev = self.cursor.min(len - 1);
             if shift {
                 let (lo, hi) = (prev.min(i), prev.max(i));
                 let paths: Vec<PathBuf> = self.visible_entries()[lo..=hi].iter().map(|e| e.path.clone()).collect();
@@ -807,6 +820,7 @@ impl App {
     }
 
     fn wheel(&mut self, target: Option<Target>, delta: isize) {
+        self.click_path = None;
         match target {
             Some(Target::SidebarItem(_)) => {
                 let base = self.sidebar_scroll.unwrap_or(self.sidebar_scroll_pos);
@@ -873,6 +887,7 @@ impl App {
     // -----------------------------------------------------------------------
 
     fn reload_listing(&mut self) {
+        self.click_path = None;
         self.listing = crate::core::read_dir(&self.cwd, self.show_hidden, self.sort_key, self.sort_reverse);
         self.cursor = 0;
         self.selected.clear();
@@ -896,6 +911,7 @@ impl App {
     /// Switch to `path` (already checked to be a directory) without touching
     /// the back/forward stacks.
     fn enter_dir(&mut self, path: PathBuf) {
+        self.sidebar_scroll = None;
         self.cwd = path;
         self.viewing_recents = false;
         self.recents.push(self.cwd.clone());
@@ -974,6 +990,7 @@ impl App {
                 .map(|bm| (bm.is_recents, bm.exists, bm.name.clone(), bm.path.clone()))
         };
         let Some((is_recents, exists, name, path)) = target else { return };
+        self.sidebar_scroll = None;
         if is_recents {
             self.enter_recents_view();
         } else if !exists {
@@ -2143,6 +2160,68 @@ mod mouse_tests {
     }
 
     #[test]
+    fn shift_click_with_stale_cursor_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.cursor = 99;
+        app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 3, 1, KeyModifiers::SHIFT));
+        assert_eq!(app.cursor, 1);
+        assert_eq!(app.selected.len(), 3, "stale cursor clamps to the last entry");
+    }
+
+    #[test]
+    fn reload_or_wheel_between_presses_prevents_double_click() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let i = index_of(&app, "adir") as u16;
+        app.on_mouse(press(3, i));
+        app.reload_listing();
+        app.on_mouse(press(3, i));
+        assert_eq!(app.cwd, dir.path(), "reload cancels the pending click");
+        app.on_mouse(press(3, i));
+        app.on_mouse(ev(MouseEventKind::ScrollDown, 3, i, KeyModifiers::NONE));
+        app.on_mouse(ev(MouseEventKind::ScrollUp, 3, i, KeyModifiers::NONE));
+        app.on_mouse(press(3, i));
+        assert_eq!(app.cwd, dir.path(), "wheel cancels the pending click");
+    }
+
+    #[test]
+    fn double_click_requires_same_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let i = index_of(&app, "adir") as u16;
+        app.on_mouse(press(3, i));
+        // Same cell, but the listing under it changed to a different entry.
+        std::fs::remove_dir(dir.path().join("adir")).unwrap();
+        std::fs::create_dir(dir.path().join("0dir")).unwrap();
+        app.listing = crate::core::read_dir(&app.cwd, app.show_hidden, app.sort_key, app.sort_reverse);
+        app.on_mouse(press(3, i));
+        assert_eq!(app.cwd, dir.path());
+    }
+
+    #[test]
+    fn navigation_and_bookmark_jump_clear_manual_sidebar_scroll() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let sub = dir.path().join("adir");
+        app.sidebar_scroll = Some(4);
+        app.navigate_to(sub);
+        assert_eq!(app.sidebar_scroll, None);
+        app.sidebar_scroll = Some(4);
+        app.go_back();
+        assert_eq!(app.sidebar_scroll, None);
+        app.sidebar_scroll = Some(4);
+        app.go_forward();
+        assert_eq!(app.sidebar_scroll, None);
+        app.sidebar_scroll = Some(4);
+        app.go_parent();
+        assert_eq!(app.sidebar_scroll, None);
+        app.sidebar_scroll = Some(4);
+        app.jump_to_bookmark(0);
+        assert_eq!(app.sidebar_scroll, None);
+    }
+
+    #[test]
     fn crumb_click_navigates_to_ancestor() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app(&dir);
@@ -2266,12 +2345,13 @@ mod mouse_tests {
     }
 
     #[test]
-    fn sidebar_click_focuses_sidebar_and_navigates() {
+    fn sidebar_click_navigates_and_unfocuses() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app(&dir);
         app.hits.push(Rect::new(30, 0, 10, 1), Target::SidebarItem(0));
+        app.sidebar_focused = true;
         app.on_mouse(press(31, 0));
-        assert!(app.sidebar_focused);
+        assert!(!app.sidebar_focused);
         assert_eq!(app.sidebar_cursor, 0);
     }
 
