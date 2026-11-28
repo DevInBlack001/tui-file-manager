@@ -24,6 +24,7 @@ fn mode_label(app: &App) -> &'static str {
         Mode::Help => "HELP",
         Mode::OpenWithPicker { .. } => "OPEN WITH",
         Mode::Trash { .. } => "TRASH",
+        Mode::ContextMenu { .. } => "MENU",
     }
 }
 

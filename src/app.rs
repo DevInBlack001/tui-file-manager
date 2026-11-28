@@ -136,6 +136,38 @@ pub enum Mode {
     /// Trash browser (`T`): lists freedesktop trash items, newest first.
     /// `marked` holds indices into `items` toggled with Space.
     Trash { items: Vec<TrashItem>, selected: usize, marked: HashSet<usize> },
+    /// Right-click menu anchored at screen cell `at`.
+    ContextMenu { items: Vec<MenuAction>, selected: usize, at: (u16, u16) },
+}
+
+/// One entry of the right-click context menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MenuAction {
+    Open,
+    OpenWith,
+    Copy,
+    Cut,
+    Paste,
+    Rename,
+    Trash,
+    Properties,
+    NewFolder,
+}
+
+impl MenuAction {
+    pub fn label(&self) -> &'static str {
+        match self {
+            MenuAction::Open => "Open",
+            MenuAction::OpenWith => "Open with...",
+            MenuAction::Copy => "Copy",
+            MenuAction::Cut => "Cut",
+            MenuAction::Paste => "Paste",
+            MenuAction::Rename => "Rename",
+            MenuAction::Trash => "Move to Trash",
+            MenuAction::Properties => "Properties",
+            MenuAction::NewFolder => "New Folder",
+        }
+    }
 }
 
 /// Results of work done off the UI thread. Anything that can block (a
@@ -228,6 +260,8 @@ pub struct App {
     pub preview_content: PreviewContent,
     preview_path: Option<PathBuf>,
     pub preview_area: Rect,
+    /// Whole-terminal rect of the last drawn frame (overlay placement).
+    pub screen: Rect,
     pub focused_mime: Option<String>,
 
     pub focused_job: Option<Job>,
@@ -351,6 +385,7 @@ impl App {
             preview_content: PreviewContent::Loading,
             preview_path: None,
             preview_area: Rect::new(0, 0, 40, 20),
+            screen: Rect::new(0, 0, 80, 24),
             focused_mime: None,
             focused_job: None,
             job_poll_at: Instant::now() - Duration::from_secs(3),
@@ -696,6 +731,10 @@ impl App {
     /// the screen dirty only when something visible changed.
     pub fn on_mouse(&mut self, ev: MouseEvent) -> Action {
         self.mouse_pos = (ev.column, ev.row);
+        if matches!(self.mode, Mode::ContextMenu { .. }) {
+            self.menu_mouse(ev);
+            return Action::None;
+        }
         if !matches!(self.mode, Mode::Normal) {
             // Hit regions belong to the screen under the overlay; ignore
             // them. The Trash and Open-with pickers let the wheel move their
@@ -729,11 +768,146 @@ impl App {
         }
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => self.click(target, ev),
+            MouseEventKind::Down(MouseButton::Right) => self.right_click(target, ev),
             MouseEventKind::ScrollDown => self.wheel(target, WHEEL_STEP),
             MouseEventKind::ScrollUp => self.wheel(target, -WHEEL_STEP),
             _ => {}
         }
         Action::None
+    }
+
+    /// Items offered for a right-click on `target`: a row gets every action
+    /// except NewFolder, blank space gets NewFolder and Paste.
+    pub fn menu_items_for(&self, target: Option<Target>) -> Vec<MenuAction> {
+        match target {
+            Some(Target::Row(_)) => vec![
+                MenuAction::Open,
+                MenuAction::OpenWith,
+                MenuAction::Copy,
+                MenuAction::Cut,
+                MenuAction::Paste,
+                MenuAction::Rename,
+                MenuAction::Trash,
+                MenuAction::Properties,
+            ],
+            _ => vec![MenuAction::NewFolder, MenuAction::Paste],
+        }
+    }
+
+    /// Rect of the open overlay that can cover the preview pane, if any.
+    /// Later overlays (drop choice, active drag) extend this match.
+    fn overlay_rect(&self) -> Option<Rect> {
+        match &self.mode {
+            Mode::ContextMenu { items, at, .. } => Some(crate::ui::menu::popup_rect(items, *at, self.screen)),
+            _ => None,
+        }
+    }
+
+    /// True while an overlay covers part of the preview pane. Terminal
+    /// graphics bypass ratatui's buffer, so the image must be hidden then.
+    pub fn overlay_over_preview(&self) -> bool {
+        self.overlay_rect().is_some_and(|r| r.intersects(self.preview_area))
+    }
+
+    fn right_click(&mut self, target: Option<Target>, ev: MouseEvent) {
+        self.click_path = None;
+        match target {
+            Some(Target::Row(i)) => {
+                let Some(path) = self.visible_entries().get(i).map(|e| e.path.clone()) else { return };
+                self.sidebar_focused = false;
+                if !self.selected.contains(&path) {
+                    self.selected.clear();
+                }
+                self.set_cursor(i);
+            }
+            Some(Target::ListBlank) => {}
+            _ => return,
+        }
+        let items = self.menu_items_for(target);
+        self.mode = Mode::ContextMenu { items, selected: 0, at: (ev.column, ev.row) };
+        self.hover = None;
+        self.mark_dirty();
+    }
+
+    fn menu_mouse(&mut self, ev: MouseEvent) {
+        let target = self.hits.at(ev.column, ev.row);
+        let hover = target.filter(|t| matches!(t, Target::MenuItem(_)));
+        if hover != self.hover {
+            self.hover = hover;
+            self.mark_dirty();
+        }
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => match target {
+                Some(Target::MenuItem(i)) => self.run_menu_item(Some(i)),
+                _ => {
+                    let inside = self.overlay_rect().is_some_and(|r| {
+                        ev.column >= r.x && ev.column < r.right() && ev.row >= r.y && ev.row < r.bottom()
+                    });
+                    if !inside {
+                        self.close_menu();
+                    }
+                }
+            },
+            MouseEventKind::Down(MouseButton::Right) => match target {
+                Some(Target::MenuItem(_)) | None => self.close_menu(),
+                Some(_) => {
+                    self.close_menu();
+                    self.right_click(target, ev);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn close_menu(&mut self) {
+        self.mode = Mode::Normal;
+        self.hover = None;
+        self.mark_dirty();
+    }
+
+    /// Close the menu and run item `idx` (or the highlighted one) through the
+    /// same handlers the keyboard uses.
+    fn run_menu_item(&mut self, idx: Option<usize>) {
+        let Mode::ContextMenu { items, selected, .. } = std::mem::replace(&mut self.mode, Mode::Normal) else { return };
+        self.hover = None;
+        self.mark_dirty();
+        let Some(action) = items.get(idx.unwrap_or(selected)).copied() else { return };
+        match action {
+            MenuAction::Open => self.enter_selected(),
+            MenuAction::OpenWith => self.open_with_menu(),
+            MenuAction::Copy => self.copy_selection(),
+            MenuAction::Cut => self.cut_selection(),
+            MenuAction::Paste => self.paste_clipboard(),
+            MenuAction::Rename => self.begin_rename(),
+            MenuAction::Trash => self.trash_selection(),
+            MenuAction::NewFolder => self.mode = Mode::Prompt(PromptKind::Mkdir, Input::default()),
+            // There is no focusable stats pane or properties dialog; the
+            // stats panel under the preview already shows the focused entry.
+            MenuAction::Properties => self.set_status("properties: see the stats panel under the preview".to_string()),
+        }
+    }
+
+    fn handle_menu_key(&mut self, key: KeyEvent, items: Vec<MenuAction>, selected: usize, at: (u16, u16)) {
+        let last = items.len().saturating_sub(1);
+        let next = match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => return self.close_menu(),
+            KeyCode::Enter => {
+                self.mode = Mode::ContextMenu { items, selected, at };
+                return self.run_menu_item(None);
+            }
+            KeyCode::Down | KeyCode::Char('j') => (selected + 1).min(last),
+            KeyCode::Up | KeyCode::Char('k') => selected.saturating_sub(1),
+            _ => selected,
+        };
+        self.mode = Mode::ContextMenu { items, selected: next, at };
+        self.mark_dirty();
+    }
+
+    fn begin_rename(&mut self) {
+        let name = self.focused_entry().map(|e| e.name.clone());
+        if let Some(name) = name {
+            self.mode = Mode::Prompt(PromptKind::Rename, name.into());
+        }
     }
 
     fn click(&mut self, target: Option<Target>, ev: MouseEvent) {
@@ -1610,6 +1784,7 @@ impl App {
             Mode::ConfirmInstallEditor => return self.handle_confirm_install_editor_key(key),
             Mode::OpenWithPicker { apps, selected } => self.handle_open_with_picker_key(key, apps, selected),
             Mode::Trash { items, selected, marked } => self.handle_trash_key(key, items, selected, marked),
+            Mode::ContextMenu { items, selected, at } => self.handle_menu_key(key, items, selected, at),
         }
         Action::None
     }
@@ -1672,12 +1847,7 @@ impl App {
             KeyCode::Char('P') => self.show_clipboard(),
             KeyCode::Char('d') => self.trash_selection(),
             KeyCode::Char('D') => self.begin_delete_confirm(),
-            KeyCode::Char('r') => {
-                let name = self.focused_entry().map(|e| e.name.clone());
-                if let Some(name) = name {
-                    self.mode = Mode::Prompt(PromptKind::Rename, name.into());
-                }
-            }
+            KeyCode::Char('r') => self.begin_rename(),
             KeyCode::Char('n') => self.mode = Mode::Prompt(PromptKind::Mkdir, Input::default()),
             KeyCode::Char('t') => self.mode = Mode::Prompt(PromptKind::Touch, Input::default()),
             KeyCode::Char('L') => self.mode = Mode::Prompt(PromptKind::SymlinkTarget, Input::default()),
@@ -2448,5 +2618,153 @@ mod mouse_tests {
         let buf = term.backend().buffer();
         assert_eq!(buf[(inner.x + 1, inner.y + 2)].bg, app.theme.hover_bg);
         assert_eq!(buf[(inner.x + 1, inner.y)].bg, app.theme.selection_bg);
+    }
+    // ----- context menu -----
+
+    fn rclick(col: u16, row: u16) -> MouseEvent {
+        ev(MouseEventKind::Down(MouseButton::Right), col, row, KeyModifiers::NONE)
+    }
+
+    fn menu_state(app: &App) -> (Vec<MenuAction>, usize, (u16, u16)) {
+        match &app.mode {
+            Mode::ContextMenu { items, selected, at } => (items.clone(), *selected, *at),
+            _ => panic!("menu not open"),
+        }
+    }
+
+    #[test]
+    fn right_click_row_opens_menu_and_focuses_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.selected.insert(dir.path().join("a.txt"));
+        app.on_mouse(rclick(3, 2));
+        let (items, sel, at) = menu_state(&app);
+        assert_eq!(app.cursor, 2);
+        assert!(app.selected.is_empty(), "row outside the selection clears it");
+        assert_eq!(at, (3, 2));
+        assert_eq!(sel, 0);
+        assert_eq!(items, app.menu_items_for(Some(Target::Row(2))));
+    }
+
+    #[test]
+    fn right_click_inside_selection_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let p = app.visible_entries()[2].path.clone();
+        app.selected.insert(p.clone());
+        app.on_mouse(rclick(3, 2));
+        assert!(app.selected.contains(&p));
+    }
+
+    #[test]
+    fn right_click_blank_menu_has_paste_and_new_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.hits.push(Rect::new(0, 10, 20, 5), Target::ListBlank);
+        app.on_mouse(rclick(3, 11));
+        let (items, _, _) = menu_state(&app);
+        assert_eq!(items, vec![MenuAction::NewFolder, MenuAction::Paste]);
+    }
+
+    #[test]
+    fn menu_items_for_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(&dir);
+        let row = app.menu_items_for(Some(Target::Row(0)));
+        assert_eq!(row.len(), 8);
+        assert!(!row.contains(&MenuAction::NewFolder));
+        assert!(row.contains(&MenuAction::Trash) && row.contains(&MenuAction::Properties));
+        assert_eq!(app.menu_items_for(None), vec![MenuAction::NewFolder, MenuAction::Paste]);
+    }
+
+    #[test]
+    fn menu_enter_runs_copy_sets_clipboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.on_mouse(rclick(3, 1));
+        let copy = menu_state(&app).0.iter().position(|a| *a == MenuAction::Copy).unwrap();
+        for _ in 0..copy {
+            app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(!app.clipboard.is_empty());
+    }
+
+    #[test]
+    fn menu_keys_j_k_move_and_clamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.on_mouse(rclick(3, 1));
+        app.on_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert_eq!(menu_state(&app).1, 0);
+        app.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(menu_state(&app).1, 1);
+    }
+
+    #[test]
+    fn menu_esc_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.on_mouse(rclick(3, 1));
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn menu_position_clamped_to_screen() {
+        let area = Rect::new(0, 0, 80, 24);
+        let items = [MenuAction::Open, MenuAction::OpenWith, MenuAction::Copy];
+        let r = crate::ui::menu::popup_rect(&items, (79, 23), area);
+        assert!(r.x + r.width <= 80 && r.y + r.height <= 24, "{r:?}");
+        assert!(r.width > 0 && r.height == 5);
+    }
+
+    #[test]
+    fn click_outside_menu_closes_without_acting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.on_mouse(rclick(3, 1));
+        app.on_mouse(press(60, 20));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.clipboard.is_empty());
+        assert_eq!(app.cursor, 1, "click did not reach the panes");
+    }
+
+    #[test]
+    fn mouse_click_on_menu_item_runs_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.on_mouse(rclick(3, 1));
+        let copy = menu_state(&app).0.iter().position(|a| *a == MenuAction::Copy).unwrap();
+        app.hits.push(Rect::new(30, 5, 10, 1), Target::MenuItem(copy));
+        app.on_mouse(press(31, 5));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(!app.clipboard.is_empty());
+    }
+
+    #[test]
+    fn right_click_on_panes_while_open_reopens_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.on_mouse(rclick(3, 1));
+        app.on_mouse(rclick(4, 3));
+        let (_, _, at) = menu_state(&app);
+        assert_eq!(at, (4, 3));
+        assert_eq!(app.cursor, 3);
+    }
+
+    #[test]
+    fn overlay_over_preview_only_when_rect_intersects_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.screen = Rect::new(0, 0, 80, 24);
+        app.preview_area = Rect::new(40, 0, 40, 20);
+        assert!(!app.overlay_over_preview());
+        let items = app.menu_items_for(Some(Target::Row(0)));
+        app.mode = Mode::ContextMenu { items: items.clone(), selected: 0, at: (2, 2) };
+        assert!(!app.overlay_over_preview());
+        app.mode = Mode::ContextMenu { items, selected: 0, at: (45, 2) };
+        assert!(app.overlay_over_preview());
     }
 }

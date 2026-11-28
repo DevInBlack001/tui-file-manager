@@ -7,6 +7,7 @@ pub mod disks;
 pub mod filelist;
 pub mod hit;
 pub mod layout;
+pub mod menu;
 pub mod preview;
 pub mod prompt;
 pub mod sidebar;
@@ -101,6 +102,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     );
 
     app.preview_area = panes.preview;
+    app.screen = area;
     app.sidebar_visible = panes.sidebar.width > 0 && panes.sidebar.height > 0;
     let mut hits = std::mem::take(&mut app.hits);
     hits.clear();
@@ -129,6 +131,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     if let Mode::Trash { items, selected, marked } = &app.mode {
         render_trash(frame, area, app, items, *selected, marked);
+    }
+    if matches!(app.mode, Mode::ContextMenu { .. }) {
+        menu::render_context_menu(frame, area, app, &mut hits);
     }
     app.hits = hits;
 }

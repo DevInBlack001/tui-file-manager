@@ -193,7 +193,9 @@ fn sync_preview_graphics(
     // LayoutMode::Disks is active; a graphic cached from before switching
     // into it must never get blitted on top, so this is treated the same
     // as "no graphics to show" (clearing anything already drawn there).
-    let graphics = if app.config.ui.layout_mode == crate::config::LayoutMode::Disks {
+    // An overlay over the preview pane would be overdrawn by the image, so
+    // the image is cleared while it is open and re-blitted when it closes.
+    let graphics = if app.config.ui.layout_mode == crate::config::LayoutMode::Disks || app.overlay_over_preview() {
         None
     } else {
         app.preview_graphics()
