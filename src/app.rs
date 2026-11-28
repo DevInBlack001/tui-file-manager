@@ -153,6 +153,12 @@ enum BgMsg {
 
 /// How long a finished-action message stays in the status bar.
 const STATUS_TTL: Duration = Duration::from_secs(4);
+/// Poll cadences, shared by the pollers and `next_deadline` so the idle
+/// wake-up time can never drift from when a poll actually becomes due.
+const MOUNTS_EVERY: Duration = Duration::from_secs(3);
+const MTP_EVERY: Duration = Duration::from_secs(5);
+const JOB_EVERY_IDLE: Duration = Duration::from_secs(2);
+const JOB_EVERY_ACTIVE: Duration = Duration::from_millis(700);
 
 pub struct StatusMsg {
     pub text: String,
@@ -397,7 +403,7 @@ impl App {
     /// or phone mount and `gio mount -li` is a real subprocess, so neither
     /// may run on the UI thread. At most one of each is in flight.
     pub fn maybe_poll_mounts(&mut self) {
-        if !self.mtp_busy && self.mtp_poll_at.elapsed() >= Duration::from_secs(5) {
+        if !self.mtp_busy && self.mtp_poll_at.elapsed() >= MTP_EVERY {
             self.mtp_poll_at = Instant::now();
             self.mtp_busy = true;
             let tx = self.bg_tx.clone();
@@ -408,7 +414,7 @@ impl App {
             });
         }
 
-        if self.mounts_busy || self.mounts_poll_at.elapsed() < Duration::from_secs(3) {
+        if self.mounts_busy || self.mounts_poll_at.elapsed() < MOUNTS_EVERY {
             return;
         }
         self.mounts_poll_at = Instant::now();
@@ -429,7 +435,7 @@ impl App {
             return;
         }
         // Poll faster while something is running so progress feels live.
-        let every = if self.tracked_jobs.is_empty() { Duration::from_secs(2) } else { Duration::from_millis(700) };
+        let every = self.job_every();
         if self.job_poll_at.elapsed() < every {
             return;
         }
@@ -644,6 +650,11 @@ impl App {
         false
     }
 
+    /// Job poll cadence: faster while something is running.
+    fn job_every(&self) -> Duration {
+        if self.tracked_jobs.is_empty() { JOB_EVERY_IDLE } else { JOB_EVERY_ACTIVE }
+    }
+
     pub fn mark_dirty(&mut self) {
         self.needs_redraw = true;
     }
@@ -680,10 +691,10 @@ impl App {
             return Duration::from_millis(50);
         }
         let until = |at: Instant, every: Duration| (at + every).saturating_duration_since(now);
-        let job_every = if self.tracked_jobs.is_empty() { Duration::from_secs(2) } else { Duration::from_millis(700) };
+        let job_every = self.job_every();
         let mut d = Duration::from_secs(5)
-            .min(until(self.mounts_poll_at, Duration::from_secs(3)))
-            .min(until(self.mtp_poll_at, Duration::from_secs(5)));
+            .min(until(self.mounts_poll_at, MOUNTS_EVERY))
+            .min(until(self.mtp_poll_at, MTP_EVERY));
         if self.transfer.is_available() {
             d = d.min(until(self.job_poll_at, job_every));
         }
@@ -1719,5 +1730,53 @@ mod input_tests {
         i.handle(&key(KeyCode::Backspace));
         for _ in 0..5 { i.handle(&key(KeyCode::Right)); }
         assert_eq!(i.cursor, 2);
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    fn idle_app() -> App {
+        let mut app = App::new(Config::default(), crate::fs::xdg::resolve());
+        let now = Instant::now();
+        app.job_poll_at = now;
+        app.mounts_poll_at = now;
+        app.mtp_poll_at = now;
+        app.job_busy = false;
+        app.mounts_busy = false;
+        app.mtp_busy = false;
+        app.tasks_running = 0;
+        app.status = None;
+        app.preview_content = PreviewContent::Unavailable("test".to_string());
+        app
+    }
+
+    #[test]
+    fn idle_deadline_is_not_the_floor() {
+        let app = idle_app();
+        assert!(app.next_deadline(Instant::now()) >= Duration::from_millis(500));
+    }
+
+    #[test]
+    fn detailed_first_row_hit_at_inner_top() {
+        use crate::ui::hit::Target;
+        let mut app = idle_app();
+        app.config.ui.view_mode = crate::config::ViewMode::Detailed;
+        app.config.ui.layout_mode = crate::config::LayoutMode::default();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        if app.visible_entries().is_empty() {
+            return;
+        }
+        let panes = crate::ui::layout::compute(
+            Rect::new(0, 0, 120, 40),
+            app.config.ui.sidebar_width_pct,
+            app.config.ui.preview_width_pct,
+            app.config.ui.layout_mode,
+        );
+        let inner_y = panes.filelist.y + 1;
+        let x = panes.filelist.x + 2;
+        assert_eq!(app.hits.at(x, inner_y), Some(Target::Row(0)));
     }
 }
