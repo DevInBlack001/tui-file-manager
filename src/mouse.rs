@@ -68,10 +68,19 @@ pub fn sanitize_label(s: &str) -> String {
 
 /// Clip to `max` characters, ending in an ellipsis when cut.
 pub fn clip_label(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
+    let cell = |c: char| ratatui::text::Span::raw(c.to_string()).width();
+    if s.chars().map(cell).sum::<usize>() <= max {
         return s.to_string();
     }
-    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    let mut out = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        if used + cell(c) > max.saturating_sub(1) {
+            break;
+        }
+        used += cell(c);
+        out.push(c);
+    }
     out.push('\u{2026}');
     out
 }

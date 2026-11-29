@@ -61,7 +61,7 @@ pub fn drop_popup_rect(area: Rect) -> Rect {
 
 /// Ghost label box near the pointer, kept inside `area`.
 pub fn ghost_rect(label: &str, at: (u16, u16), area: Rect) -> Rect {
-    let w = (label.chars().count() as u16 + 2).min(area.width);
+    let w = (Span::raw(label).width() as u16 + 2).min(area.width);
     let x = at.0.saturating_add(2).min(area.right().saturating_sub(w)).max(area.x);
     let y = at.1.saturating_add(1).min(area.bottom().saturating_sub(1)).max(area.y);
     Rect::new(x, y, w, 1.min(area.height))

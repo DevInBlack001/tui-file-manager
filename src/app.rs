@@ -799,10 +799,27 @@ impl App {
 
         let target = self.hits.at(ev.column, ev.row);
         if self.drag.is_active() {
-            if matches!(ev.kind, MouseEventKind::Drag(_) | MouseEventKind::Moved) {
-                self.drag_update(target, prev_pos);
+            match ev.kind {
+                // SGR Moved means no button is held: the release was lost.
+                MouseEventKind::Moved => {
+                    self.drag = DragState::Idle;
+                    self.hover = None;
+                    self.drag_deferred = false;
+                    self.mark_dirty();
+                    return Action::None;
+                }
+                MouseEventKind::Down(_) => {
+                    self.drag = DragState::Idle;
+                    self.hover = None;
+                    self.drag_deferred = false;
+                    self.mark_dirty();
+                }
+                MouseEventKind::Drag(_) => {
+                    self.drag_update(target, prev_pos);
+                    return Action::None;
+                }
+                _ => return Action::None,
             }
-            return Action::None;
         }
         if target != self.hover {
             self.hover = target;
@@ -811,8 +828,17 @@ impl App {
         match ev.kind {
             MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Moved => self.maybe_start_drag(),
             MouseEventKind::Down(MouseButton::Left) => {
+                let before = (self.cwd.clone(), self.viewing_recents);
                 self.click(target, ev);
-                self.arm_drag(target, ev);
+                // A click that navigated (double click into a folder) leaves
+                // the pressed row gone; only sidebar presses may still arm.
+                let moved = before != (self.cwd.clone(), self.viewing_recents) || !matches!(self.mode, Mode::Normal);
+                if matches!(target, Some(Target::SidebarItem(_))) || !moved {
+                    self.arm_drag(target, ev);
+                } else {
+                    self.drag = DragState::Idle;
+                    self.bm_press = None;
+                }
             }
             MouseEventKind::Down(MouseButton::Right) => self.right_click(target, ev),
             MouseEventKind::ScrollDown => self.wheel(target, WHEEL_STEP),
@@ -3496,7 +3522,7 @@ mod mouse_tests {
     }
 
     #[test]
-    fn drag_hover_uses_theme_hover_bg_and_trash_zone_only_while_dragging() {
+    fn trash_zone_appears_while_dragging_and_folder_hover_uses_hover_bg() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = fresh_hits_app(&dir);
         app.transfer = TransferClient::unavailable();
@@ -3505,10 +3531,9 @@ mod mouse_tests {
         let inner_row = (0..30).find(|&y| app.hits.at(40, y).is_some_and(|t| t == Target::Row(1))).unwrap();
         app.on_mouse(press(40, inner_row));
         app.on_mouse(drag_ev(46, inner_row));
-        let (term, _) = draw_app(&mut app, 100, 30);
+        let (_term, _) = draw_app(&mut app, 100, 30);
         let tz = (0..100).find(|&x| app.hits.at(x, 0) == Some(Target::TrashZone));
         assert!(tz.is_some(), "trash zone appears while dragging");
-        let _ = term;
         // Hover the folder row: highlighted with hover_bg.
         let dir_row = (0..30).find(|&y| app.hits.at(40, y).is_some_and(|t| t == Target::Row(0))).unwrap();
         app.on_mouse(drag_ev(40, dir_row));
@@ -3583,5 +3608,70 @@ mod mouse_tests {
         }
         // 5 rows: popup height 5, inner 3 rows, last selectable index 2.
         assert_eq!(menu_state(&app).1, 2);
+    }
+
+    #[test]
+    fn moved_during_drag_cancels_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        start_drag_a(&mut app);
+        app.on_mouse(ev(MouseEventKind::Moved, 3, 0, KeyModifiers::NONE));
+        assert!(matches!(app.drag, DragState::Idle));
+        assert_eq!(app.hover, None);
+        app.on_mouse(up(3, 0));
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn down_during_drag_resets_it_and_is_handled_as_a_click() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        start_drag_a(&mut app);
+        app.on_mouse(press(3, 2));
+        assert_eq!(app.cursor, 2, "the click was processed");
+        assert!(matches!(app.drag, DragState::Pressed { row: 2, .. }));
+        app.on_mouse(up(3, 2));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.status.is_none(), "no stray drop");
+    }
+
+    #[test]
+    fn double_click_into_folder_does_not_arm_a_drag() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        std::fs::write(dir.path().join("adir").join("inner.txt"), b"x").unwrap();
+        app.on_mouse(press(3, 0));
+        app.on_mouse(up(3, 0));
+        app.on_mouse(press(3, 0));
+        assert_eq!(app.cwd, dir.path().join("adir"));
+        assert!(matches!(app.drag, DragState::Idle));
+        app.on_mouse(drag_ev(9, 0));
+        assert!(matches!(app.drag, DragState::Idle));
+    }
+
+    #[test]
+    fn drop_checked_opens_popup_or_reports_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        let paths = vec![dir.path().join("a.txt")];
+        let dest = dir.path().join("adir");
+        app.tasks_running = 2;
+        app.bg_tx.send(BgMsg::DropChecked { paths: paths.clone(), dest: dest.clone(), result: Ok(()) }).unwrap();
+        app.poll_background();
+        assert!(matches!(&app.mode, Mode::DropChoice { dest: d, .. } if d == &dest));
+        assert_eq!(app.tasks_running, 1);
+        app.mode = Mode::Normal;
+        app.bg_tx.send(BgMsg::DropChecked { paths, dest, result: Err("gone".into()) }).unwrap();
+        app.poll_background();
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.status.as_ref().is_some_and(|s| s.is_error && s.text == "gone"));
+        assert_eq!(app.tasks_running, 0);
+    }
+
+    #[test]
+    fn ghost_rect_uses_cell_width() {
+        let area = Rect::new(0, 0, 80, 24);
+        let r = crate::ui::menu::ghost_rect("\u{4e2d}\u{6587}", (5, 5), area);
+        assert_eq!(r.width, 6);
     }
 }
