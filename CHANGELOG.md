@@ -21,7 +21,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The main loop redraws only when something changed and sleeps until the next due timer, instead of drawing every 150 ms. Measured on release: 0.18 % CPU idle over 60 seconds (11 ticks) and 5.6 MB resident, against 1 to 2 percent CPU and 6 MB in v0.5.0.
 - Queued input is drained for at most 8 ms per loop turn, so a burst of key presses (an unbracketed paste) no longer freezes the screen until it has all been handled. Pointer motion bursts collapse into one update.
+- Glyph previews with sizes: `BIN` (bin, exe, elf, out, o, run, appimage, msi, com, extensionless ELF) and `DLL` (dll, so, dylib, lib, a, ocx, sys, drv, `libfoo.so.1`), plus bytecode, Flash, certificate, database, font and game data glyphs captioned with the specific type (`PYC`, `SQLITE`, `TTF`). Unlisted extensions get a neutral file glyph captioned with the extension. One table (`EXTENSION_GLYPHS`) maps extensions to glyphs. Pictures chafa cannot decode (`.tga`, `.psd`, ...) get a picture glyph. A missing `pdftotext` shows a message.
+- `.ts`, `.mts`, `.cts` and `.tsx` are text unless the content is an MPEG transport stream. A built-in text table (vue, java, kt, dart, sql, proto, nix, zig, Makefile, Dockerfile, LICENSE and many more) skips the `file` subprocess. Text-extension files with binary content get a glyph instead of a `bat` warning.
+- `.map` source maps show a short summary (version, source count, first names); a map that does not parse as JSON within 256 KiB shows its first 2 KiB.
+- Minified single-line text no longer reaches the UI as a huge line: plain reads stop at 1 MiB, lines are clipped to 1000 characters, and such files skip `bat`.
 - Directories no longer show a trailing `/` in the file list and the trash browser; color and icon mark them. Symlink (`@`) and broken symlink (`!`) suffixes stay.
+
+### Removed
+
+- The hex dump preview. Every file that used to fall to a hex dump now gets a glyph. The `max_binary_bytes` config key is deprecated and ignored; configs that still set it keep loading.
 
 ## [0.5.0] - 2026-11-15
 

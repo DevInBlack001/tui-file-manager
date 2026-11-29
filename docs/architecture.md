@@ -253,14 +253,29 @@ still matches the focused entry.
 `render_preview` in `preview/mod.rs` picks a renderer in this order:
 
 1. Directory: `directory.rs` (counts and size from `symlink_metadata`).
-2. By extension: document, disc image, archive, torrent and `.ovpn` files get
-   a glyph from `glyph.rs`, never their content.
+2. By extension: `EXTENSION_GLYPHS` in `preview/mod.rs` is the single table
+   mapping a lowercase extension to a glyph kind (`BIN`, `DLL`, bytecode,
+   Flash, certificate, database, font, game data, document, disc, archive,
+   torrent, VPN). To support a new extension, add it to the row of its kind
+   (one line); to add a family, add a `Kind`, a row and a builder in
+   `glyph.rs`. Captions are the specific type (`PYC`, `SQLITE`, `TTF`).
+   `libfoo.so.1` style names get the `DLL` glyph.
 3. `is_ssh_key_file`: a bounded first 64 byte read, glyph on a key header.
-4. `fs::mime::detect`, then text (`text.rs`, `bat`), image (`image.rs`,
-   `chafa`), video (`video.rs`, `ffmpegthumbnailer` then chafa, only when
-   `video_thumbs` is set), PDF (`pdf.rs`, `pdftotext`), else hex (`hex.rs`).
+4. `.map` files: `text::render_sourcemap` (at most 256 KiB, JSON summary, or
+   the first 2 KiB clipped to the pane width when it does not parse).
+5. `fs::mime::detect` (built-in text table and `.ts` versus MPEG-TS check
+   first, then `mime_guess`, then `file`), then text (`text.rs`, `bat`; a NUL
+   in the first 4 KiB means binary and gets a glyph; lines are clipped to
+   1000 characters and a file with a minified line skips `bat`), image
+   (`image.rs`, `chafa`; formats chafa cannot decode get a picture glyph),
+   video (`video.rs`, only when `video_thumbs` is set), PDF (`pdf.rs`,
+   `pdftotext`, a message when it is missing).
+6. Everything else: an extensionless ELF gets the `BIN` glyph; any other file
+   gets the neutral file glyph captioned with its upper-cased extension (or a
+   short `file --brief` description when it has none) and its size. There is
+   no hex dump and no generic binary glyph.
 
-`PreviewContent` variants are `Text`, `AnsiText`, `ChafaLines`, `HexDump`,
+`PreviewContent` variants are `Text`, `AnsiText`, `ChafaLines`,
 `RawGraphics`, `Glyph`, `DirSummary`, `Unavailable` and `Loading`. Only
 `RawGraphics` reaches the terminal outside ratatui (see main.rs above).
 

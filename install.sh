@@ -218,7 +218,6 @@ view_mode           = "list"    # list | compact | detailed | grid | tree | colu
 [preview]
 enabled          = true
 max_text_lines   = 200
-max_binary_bytes = 512
 image_renderer   = "auto"
 video_thumbs     = true
 

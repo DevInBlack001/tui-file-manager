@@ -24,10 +24,12 @@ passing, in about a second. Resource budgets are measured separately, see
 | `src/core/diskspace.rs` | `statvfs` on `/`, byte formatting tiers, used fraction at zero total. |
 | `src/fs/ops.rs` | Compression to every supported format, refusal to overwrite, unknown extensions and foreign paths, and that `spawn_detached` starts a child in its own session. |
 | `src/fs/trash.rs` | Newest first listing with decoded paths, relative path and missing trash rejection, restore, and restore refusing to overwrite. |
-| `src/preview/hex.rs` | Hex dump formatting for printable, non printable and partial lines. |
+| `src/preview/mod.rs`, `glyph.rs` | Glyph kind and caption per extension (`BIN`, `DLL`, bytecode, databases, fonts, game data), the neutral file glyph for unknown extensions, extensionless ELF, `libfoo.so.1`, no duplicate table entries, no "binary" caption, `.ts` as text, the `.map` summary, the missing `pdftotext` message. |
+| `src/preview/text.rs` | Source map summary and fallback (malformed and oversize), line clipping for plain and ANSI text, a 3 MiB single line staying bounded. |
+| `src/fs/mime.rs` | MPEG-TS detection against TypeScript samples, the built-in text table, extended text MIME types. |
 | `src/ui/ansi.rs` | SGR colours (basic, 256, truecolor), bold and reset, dropping non SGR CSI, OSC and Sixel DCS payloads, and malformed or unterminated sequences not panicking or hanging. |
 
-Nothing in `core/transfer.rs`, the preview renderers other than hex, the theme
+Nothing in `core/transfer.rs`, the image, video, PDF and directory preview renderers, the theme
 loaders, config parsing or key handling has a unit test. Those need the manual
 checks below.
 

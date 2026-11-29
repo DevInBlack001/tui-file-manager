@@ -211,7 +211,9 @@ pub struct PreviewConfig {
     pub enabled: bool,
     /// Maximum lines to read for text preview.
     pub max_text_lines: usize,
-    /// Maximum bytes to display for binary preview.
+    /// Deprecated and ignored: hex dump previews were replaced by glyphs.
+    /// Still parsed so existing config files keep loading.
+    #[allow(dead_code)]
     pub max_binary_bytes: usize,
     pub image_renderer: ImageRenderer,
     pub video_thumbs: bool,
@@ -354,7 +356,6 @@ toolbar             = true      # toolbar + breadcrumb rows (auto-hidden on smal
 [preview]
 enabled          = true
 max_text_lines   = 200
-max_binary_bytes = 512
 image_renderer   = "auto"
 video_thumbs     = true
 

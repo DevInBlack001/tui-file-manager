@@ -81,12 +81,14 @@ with `sudo` resolved through `resolve_bin`.
   `/proc/self/mounts` through `read_capped` (`core/mounts.rs`), the recents
   state file at 512 KiB (`core/recents.rs`), `/etc/passwd` and `/etc/group`
   lookups at 2 MiB (`core/entry.rs`),
-  hex preview at `max_binary_bytes` (`preview/hex.rs`), and the SSH key sniff at
-  64 bytes (`preview/mod.rs`). The transfer socket reply is capped at 2 MiB.
+  the plain text preview at 1 MiB with lines clipped to 1000 characters, source
+  maps at 256 KiB, the MPEG-TS sniff at 1 KiB, the binary sniff at 4 KiB
+  (`preview/text.rs`, `fs/mime.rs`), and the SSH key sniff at 64 bytes
+  (`preview/mod.rs`). The transfer socket reply is capped at 2 MiB.
 - **Bounded tool output.** `bat` and `pdftotext` output is capped at 2 MiB, and
   `chafa` output at 16 MiB (`preview/text.rs`, `pdf.rs`, `image.rs`).
 - **Symlinks.** Entries are stat'ed with `symlink_metadata` (`core/entry.rs`) and
-  trash items are never followed (`fs/trash.rs`). The text, hex, PDF, image and
+  trash items are never followed (`fs/trash.rs`). The text, PDF, image and
   video previews refuse a symlink with `is_symlink()`. Theme files and the
   recents state file are skipped when they are symlinks. The trash `.trashinfo`
   read opens with `O_NOFOLLOW`. The other checks are `is_symlink()` followed by

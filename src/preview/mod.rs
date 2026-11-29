@@ -1,6 +1,5 @@
 pub mod directory;
 pub mod glyph;
-pub mod hex;
 pub mod image;
 pub mod pdf;
 pub mod text;
@@ -36,8 +35,6 @@ pub enum PreviewContent {
     AnsiText(Vec<String>),
     /// Pre-rendered chafa ANSI lines.
     ChafaLines(Vec<String>),
-    /// Hex dump lines.
-    HexDump(Vec<String>),
     /// Raw terminal graphics protocol payload (chafa's `--format kitty` or
     /// `--format sixels` output, optionally wrapped for a multiplexer via
     /// `--passthrough`) for a real raster image, to be written directly to
@@ -47,8 +44,8 @@ pub enum PreviewContent {
     /// CLI helper, never a live terminal query) to support it.
     RawGraphics(Vec<u8>),
     /// A hand-drawn, theme-coloured ASCII glyph (e.g. disc icon for .iso,
-    /// archive icon for .zip) shown instead of a hex dump for well-known
-    /// binary container formats.
+    /// archive icon for .zip) shown for binary files. Raw bytes are never
+    /// previewed.
     Glyph(Vec<GlyphLine>),
     /// Directory summary lines.
     DirSummary {
@@ -72,7 +69,6 @@ pub struct PreviewRequest {
     pub width: u16,
     pub height: u16,
     pub max_text_lines: usize,
-    pub max_binary_bytes: usize,
     pub video_thumbs: bool,
 }
 
@@ -108,7 +104,6 @@ impl Previewer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn request(
         &self,
         path: PathBuf,
@@ -116,7 +111,6 @@ impl Previewer {
         width: u16,
         height: u16,
         max_text_lines: usize,
-        max_binary_bytes: usize,
         video_thumbs: bool,
     ) {
         let req = PreviewRequest {
@@ -125,7 +119,6 @@ impl Previewer {
             width,
             height,
             max_text_lines,
-            max_binary_bytes,
             video_thumbs,
         };
         // Bounded channel: discard request if worker is busy with previous item
@@ -133,29 +126,69 @@ impl Previewer {
     }
 }
 
-const DISC_EXTENSIONS: &[&str] = &["iso", "img", "bin", "nrg", "mdf", "toast", "dmg"];
+/// Which glyph an extension gets. Adding support for a new extension is one
+/// entry in `EXTENSION_GLYPHS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Bin,
+    Dll,
+    Bytecode,
+    Flash,
+    Certificate,
+    Database,
+    Font,
+    GameData,
+    Document,
+    Disc,
+    Archive,
+    Torrent,
+    Vpn,
+}
 
-// Every well-known archive/compression container, so the glyph isn't limited
-// to just .zip: general-purpose archives, tarballs (bare and pre-compressed
-// single-file forms), package formats built on the same containers, and
-// legacy/less common compressors.
-const ARCHIVE_EXTENSIONS: &[&str] = &[
-    // general-purpose archives
-    "zip", "7z", "rar", "cab", "ar", "cpio", "arj", "lha", "lzh",
-    // tar and its compressed variants
-    "tar", "tgz", "tbz", "tbz2", "txz", "tzst", "taz", "tlz",
-    // standalone compressors
-    "gz", "bz2", "xz", "zst", "lz", "lz4", "lzma", "lzo", "z",
-    // archive-based package formats
-    "jar", "war", "ear", "apk", "xpi", "whl", "deb", "rpm", "crx",
+/// The one extension to glyph table. Each row is a glyph kind and the
+/// lowercase extensions that use it. To support a new extension, add it to
+/// the matching row (or add a row for a new kind and a builder in
+/// `glyph.rs`). Extensions not listed here get the neutral file glyph
+/// captioned with the extension itself.
+const EXTENSION_GLYPHS: &[(Kind, &[&str])] = &[
+    (Kind::Bin, &["bin", "exe", "elf", "out", "o", "run", "appimage", "msi", "com"]),
+    (Kind::Dll, &["dll", "so", "dylib", "lib", "a", "ocx", "sys", "drv"]),
+    (Kind::Bytecode, &["pyc", "pyo", "class", "jar", "war", "wasm", "beam"]),
+    (Kind::Flash, &["swf"]),
+    // Binary certificates and key stores. Content is never shown.
+    (Kind::Certificate, &["crt", "cer", "der", "p12", "pfx", "gpg", "kbx"]),
+    (Kind::Database, &["db", "sqlite", "sqlite3", "ldb", "mdb", "kdbx"]),
+    (Kind::Font, &["ttf", "otf", "woff", "woff2"]),
+    (
+        Kind::GameData,
+        &[
+            "bnk", "pak", "dat", "res", "ress", "assets", "resource", "tablet", "symbols",
+            "flat", "nls", "pkg",
+        ],
+    ),
+    // OpenDocument and Microsoft Office formats: zip containers, but
+    // documents to the user.
+    (
+        Kind::Document,
+        &[
+            "ods", "ots", "odt", "ott", "odp", "otp", "odg", "otg", "odf", "odc", "xlsx",
+            "xlsm", "xls", "docx", "docm", "doc", "pptx", "pptm", "ppt",
+        ],
+    ),
+    (Kind::Disc, &["iso", "img", "nrg", "mdf", "toast", "dmg"]),
+    (
+        Kind::Archive,
+        &[
+            "zip", "7z", "rar", "cab", "ar", "cpio", "arj", "lha", "lzh", "tar", "tgz", "tbz",
+            "tbz2", "txz", "tzst", "taz", "tlz", "gz", "bz2", "xz", "zst", "lz", "lz4", "lzma",
+            "lzo", "z", "ear", "apk", "xpi", "whl", "deb", "rpm", "crx",
+        ],
+    ),
+    (Kind::Torrent, &["torrent"]),
+    // OpenVPN configs are plain text but commonly embed certificates, keys or
+    // credentials inline, so a glyph replaces their content unconditionally.
+    (Kind::Vpn, &["ovpn"]),
 ];
-const TORRENT_EXTENSIONS: &[&str] = &["torrent"];
-
-// OpenVPN config files are plain text, so without this check they'd go
-// through the normal text preview - but they commonly embed certificates,
-// private keys, or plaintext credentials inline. Their content is never
-// shown; a glyph replaces it unconditionally.
-const VPN_EXTENSIONS: &[&str] = &["ovpn"];
 
 /// Detects an SSH/TLS key file by content rather than extension or filename,
 /// since SSH keys conventionally have no extension at all (`id_rsa`,
@@ -163,9 +196,7 @@ const VPN_EXTENSIONS: &[&str] = &["ovpn"];
 /// KEY-----`) and public keys (`ssh-ed25519 AAAA...`, `ecdsa-sha2-...`): a
 /// public key's comment field commonly carries a username and hostname, so
 /// its content is treated the same way. A bounded read of the first line
-/// only: real key files are always well over this size, so a plain text
-/// file that happens to start the same way and is otherwise empty has no
-/// real content for the false-positive case here to leak.
+/// only.
 fn is_ssh_key_file(path: &std::path::Path) -> bool {
     use std::io::Read;
     let Ok(mut file) = std::fs::File::open(path) else { return false };
@@ -177,17 +208,60 @@ fn is_ssh_key_file(path: &std::path::Path) -> bool {
         || head.starts_with("ecdsa-sha2-")
 }
 
-// OpenDocument and Microsoft Office document formats. These are zip
-// containers under the hood, but showing them as a generic "ARCHIVE" glyph
-// (or a hex dump, since mime_guess doesn't always resolve them to something
-// preview-friendly) is misleading - they're documents, not archives a user
-// would want to unpack.
-const DOCUMENT_EXTENSIONS: &[&str] = &[
-    // OpenDocument family (.ods and its siblings/alternatives)
-    "ods", "ots", "odt", "ott", "odp", "otp", "odg", "otg", "odf", "odc",
-    // Microsoft Office family
-    "xlsx", "xlsm", "xls", "docx", "docm", "doc", "pptx", "pptm", "ppt",
-];
+/// True when the first four bytes are the ELF magic.
+fn is_elf_file(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut buf = [0u8; 4];
+    file.read_exact(&mut buf).is_ok() && buf == *b"\x7fELF"
+}
+
+/// True for numbered shared library names such as `libfoo.so.1.2`.
+fn is_versioned_shared_lib(name: &str) -> bool {
+    name.to_lowercase().contains(".so.")
+}
+
+/// Glyph for a lowercase extension from `EXTENSION_GLYPHS`, or `None` when
+/// the table does not list it.
+fn extension_glyph(ext: &str) -> Option<Vec<GlyphLine>> {
+    let kind = EXTENSION_GLYPHS
+        .iter()
+        .find(|(_, exts)| exts.contains(&ext))
+        .map(|(k, _)| *k)?;
+    let cap = ext.to_uppercase();
+    Some(match kind {
+        Kind::Bin => glyph::executable(),
+        Kind::Dll => glyph::dll(),
+        Kind::Bytecode => glyph::bytecode(&cap),
+        Kind::Flash => glyph::flash(&cap),
+        Kind::Certificate => glyph::certificate(&cap),
+        Kind::Database => glyph::database(&cap),
+        Kind::Font => glyph::font(&cap),
+        Kind::GameData => glyph::game_data(&cap),
+        Kind::Document => glyph::document(),
+        Kind::Disc => glyph::disc(),
+        Kind::Archive => glyph::archive(),
+        Kind::Torrent => glyph::torrent(),
+        Kind::Vpn => glyph::vpn(),
+    })
+}
+
+fn with_size(g: Vec<GlyphLine>, path: &std::path::Path) -> PreviewContent {
+    let size = std::fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0);
+    PreviewContent::Glyph(glyph::with_size(g, size))
+}
+
+/// Neutral file glyph for an extension with no dedicated glyph: captioned
+/// with the upper-cased extension, or (no extension) a short `file --brief`
+/// description, or nothing but the size.
+fn unknown_glyph(path: &std::path::Path, ext: &str) -> PreviewContent {
+    let caption = if !ext.is_empty() {
+        ext.to_uppercase()
+    } else {
+        crate::fs::mime::brief_description(path).unwrap_or_default()
+    };
+    with_size(glyph::file_icon(&caption), path)
+}
 
 fn render_preview(
     req: &PreviewRequest,
@@ -205,35 +279,217 @@ fn render_preview(
         .and_then(|e| e.to_str())
         .map(|e| e.to_lowercase())
         .unwrap_or_default();
-    if DOCUMENT_EXTENSIONS.contains(&ext.as_str()) {
-        return PreviewContent::Glyph(glyph::document());
+    if let Some(g) = extension_glyph(&ext) {
+        return with_size(g, path);
     }
-    if DISC_EXTENSIONS.contains(&ext.as_str()) {
-        return PreviewContent::Glyph(glyph::disc());
-    }
-    if ARCHIVE_EXTENSIONS.contains(&ext.as_str()) {
-        return PreviewContent::Glyph(glyph::archive());
-    }
-    if TORRENT_EXTENSIONS.contains(&ext.as_str()) {
-        return PreviewContent::Glyph(glyph::torrent());
-    }
-    if VPN_EXTENSIONS.contains(&ext.as_str()) {
-        return PreviewContent::Glyph(glyph::vpn());
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if is_versioned_shared_lib(name) {
+        return with_size(glyph::dll(), path);
     }
     if is_ssh_key_file(path) {
-        return PreviewContent::Glyph(glyph::ssh_key());
+        return with_size(glyph::ssh_key(), path);
+    }
+    if ext == "map" {
+        return text::render_sourcemap(path, req.width);
     }
 
     let mime = crate::fs::mime::detect(path);
     if crate::fs::mime::is_text(&mime) {
+        if text::looks_binary(path) {
+            return unknown_glyph(path, &ext);
+        }
         text::render(path, req.max_text_lines)
     } else if crate::fs::mime::is_image(&mime) {
-        image::render(path, req.width, req.height, truecolor, graphics, passthrough)
+        match image::render(path, req.width, req.height, truecolor, graphics, passthrough) {
+            // chafa could not decode this format (tga, bmp, psd, ...): show
+            // a picture glyph instead of an error.
+            PreviewContent::Unavailable(_)
+                if !path.is_symlink() && std::path::Path::new("/usr/bin/chafa").exists() =>
+            {
+                with_size(glyph::picture(&ext.to_uppercase()), path)
+            }
+            other => other,
+        }
     } else if crate::fs::mime::is_video(&mime) && req.video_thumbs {
         video::render(path, req.width, req.height, truecolor, graphics, passthrough)
     } else if crate::fs::mime::is_pdf(&mime) {
         pdf::render(path, req.max_text_lines)
+    } else if ext.is_empty() && is_elf_file(path) {
+        with_size(glyph::executable(), path)
     } else {
-        hex::render(path, req.max_binary_bytes)
+        unknown_glyph(path, &ext)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caption(g: &[GlyphLine]) -> String {
+        g.iter()
+            .map(|l| l.iter().map(|(s, _)| s.as_str()).collect::<String>().trim().to_owned())
+            .rfind(|s| !s.is_empty())
+            .unwrap_or_default()
+    }
+
+    fn kind(ext: &str) -> String {
+        caption(&extension_glyph(ext).unwrap_or_else(|| panic!("no glyph for {ext}")))
+    }
+
+    #[test]
+    fn bin_and_dll_families() {
+        for e in ["bin", "exe", "elf", "out", "o", "run", "appimage", "msi", "com"] {
+            assert_eq!(kind(e), "BIN", "{e}");
+        }
+        for e in ["dll", "so", "dylib", "lib", "a", "ocx", "sys", "drv"] {
+            assert_eq!(kind(e), "DLL", "{e}");
+        }
+        assert!(is_versioned_shared_lib("libfoo.so.1.2"));
+        assert!(!is_versioned_shared_lib("notes.txt"));
+    }
+
+    #[test]
+    fn specific_captions_per_extension() {
+        for e in ["pyc", "pyo", "class", "jar", "war", "wasm", "beam", "swf", "crt", "cer",
+            "der", "p12", "pfx", "gpg", "kbx", "db", "sqlite", "sqlite3", "ldb", "mdb",
+            "kdbx", "ttf", "otf", "woff", "woff2", "bnk", "pak", "dat", "res", "ress",
+            "assets", "resource", "tablet", "symbols", "flat", "nls", "pkg"]
+        {
+            assert_eq!(kind(e), e.to_uppercase(), "{e}");
+        }
+    }
+
+    #[test]
+    fn existing_families_unchanged() {
+        assert_eq!(kind("iso"), "DISC IMAGE");
+        assert_eq!(kind("zip"), "ARCHIVE");
+        assert_eq!(kind("docx"), "DOCUMENT");
+        assert_eq!(kind("torrent"), "TORRENT");
+        assert_eq!(kind("ovpn"), "VPN");
+    }
+
+    #[test]
+    fn no_generic_binary_caption_anywhere() {
+        for (_, exts) in EXTENSION_GLYPHS {
+            for e in *exts {
+                let c = kind(e);
+                assert!(!c.to_lowercase().contains("binary"), "{e}: {c}");
+            }
+        }
+    }
+
+    #[test]
+    fn extension_table_has_no_duplicates() {
+        let mut all: Vec<&str> = EXTENSION_GLYPHS.iter().flat_map(|(_, e)| e.iter().copied()).collect();
+        let n = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), n);
+    }
+
+    #[test]
+    fn unknown_extension_has_no_table_entry() {
+        assert!(extension_glyph("zzzz").is_none());
+    }
+
+    fn req(path: &std::path::Path) -> PreviewRequest {
+        PreviewRequest {
+            path: path.to_path_buf(),
+            is_dir: false,
+            width: 80,
+            height: 24,
+            max_text_lines: 50,
+            video_thumbs: true,
+        }
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("fim-prev-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn glyph_of(p: &std::path::Path) -> Vec<GlyphLine> {
+        match render_preview(&req(p), false, None, None) {
+            PreviewContent::Glyph(g) => g,
+            other => panic!("expected glyph, got {other:?}"),
+        }
+    }
+
+    fn lines_text(g: &[GlyphLine]) -> Vec<String> {
+        g.iter().map(|l| l.iter().map(|(s, _)| s.as_str()).collect::<String>().trim().to_owned()).collect()
+    }
+
+    #[test]
+    fn unknown_extension_gets_neutral_glyph_captioned_with_extension() {
+        let d = scratch("unk");
+        let p = d.join("blob.nfo");
+        std::fs::write(&p, [0u8, 1, 2, 3, 0xff, 0xfe, 0, 0, 9, 9]).unwrap();
+        let t = lines_text(&glyph_of(&p));
+        assert!(t.contains(&"NFO".to_owned()), "{t:?}");
+        assert_eq!(t.last().unwrap(), "10B");
+        assert!(!t.iter().any(|l| l.to_lowercase().contains("binary")));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn extensionless_unknown_file_has_size_and_no_binary_caption() {
+        let d = scratch("noext");
+        let p = d.join("mystery");
+        std::fs::write(&p, [0u8, 1, 2, 3, 0x80, 0x81, 0, 0, 7, 7, 0xfe, 0xfd]).unwrap();
+        let t = lines_text(&glyph_of(&p));
+        assert!(t.last().unwrap().ends_with('B'));
+        assert!(!t.iter().any(|l| l.to_lowercase().contains("binary")));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn extensionless_elf_is_bin() {
+        let d = scratch("elf");
+        let p = d.join("prog");
+        let mut data = b"\x7fELF".to_vec();
+        data.extend_from_slice(&[2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 62, 0]);
+        std::fs::write(&p, data).unwrap();
+        let t = lines_text(&glyph_of(&p));
+        assert!(t.contains(&"BIN".to_owned()), "{t:?}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn versioned_shared_lib_is_dll() {
+        let d = scratch("so");
+        let p = d.join("libfoo.so.1");
+        std::fs::write(&p, b"\x7fELF").unwrap();
+        assert!(lines_text(&glyph_of(&p)).contains(&"DLL".to_owned()));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn typescript_file_is_text_not_video() {
+        let d = scratch("ts");
+        let p = d.join("app.ts");
+        std::fs::write(&p, "export const x: number = 1;\n").unwrap();
+        assert!(matches!(
+            render_preview(&req(&p), false, None, None),
+            PreviewContent::Text(_) | PreviewContent::AnsiText(_)
+        ));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn pdf_without_pdftotext_is_message_not_hex() {
+        assert!(pdf::missing_tool_message().contains("pdftotext"));
+    }
+
+    #[test]
+    fn sourcemap_file_gets_summary_text() {
+        let d = scratch("map");
+        let p = d.join("app.js.map");
+        std::fs::write(&p, r#"{"version":3,"sources":["a.ts","b.ts"],"mappings":"AAAA"}"#).unwrap();
+        match render_preview(&req(&p), false, None, None) {
+            PreviewContent::Text(l) => assert_eq!(l[0], "Source map"),
+            other => panic!("{other:?}"),
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

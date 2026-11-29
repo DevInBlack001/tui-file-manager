@@ -786,7 +786,6 @@ impl App {
                         inner_width,
                         inner_height,
                         self.config.preview.max_text_lines,
-                        self.config.preview.max_binary_bytes,
                         self.config.preview.video_thumbs,
                     );
                 } else {

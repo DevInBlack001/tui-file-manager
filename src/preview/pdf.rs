@@ -1,17 +1,20 @@
 // src/preview/pdf.rs
-// PDF text preview via pdftotext(1). Falls back to hex dump if pdftotext
+// PDF text preview via pdftotext(1). Shows a short message if pdftotext
 // is not available.
 
 const PDFTOTEXT_PATH: &str = "/usr/bin/pdftotext";
 /// Maximum bytes read from pdftotext's stdout.
 const MAX_OUTPUT_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
-/// Hex dump byte cap used when pdftotext is absent.
-const HEX_FALLBACK_BYTES: usize = 512;
+
+/// Message shown when pdftotext is not installed.
+pub fn missing_tool_message() -> String {
+    "pdftotext not installed (package poppler) - cannot show PDF text".to_owned()
+}
 
 /// Render the first page of a PDF as plain text.
 ///
-/// If `/usr/bin/pdftotext` is absent, falls back to a 512-byte hex dump via
-/// `crate::preview::hex::render`. On success returns `Text`.
+/// If `/usr/bin/pdftotext` is absent, returns `Unavailable` with an install
+/// hint. On success returns `Text`.
 pub fn render(path: &std::path::Path, max_lines: usize) -> crate::preview::PreviewContent {
     // TOCTOU guard.
     if path.is_symlink() {
@@ -30,8 +33,7 @@ pub fn render(path: &std::path::Path, max_lines: usize) -> crate::preview::Previ
     };
 
     if !std::path::Path::new(PDFTOTEXT_PATH).exists() {
-        // Graceful fallback: show the raw bytes as a hex dump.
-        return crate::preview::hex::render(path, HEX_FALLBACK_BYTES);
+        return crate::preview::PreviewContent::Unavailable(missing_tool_message());
     }
 
     match run_pdftotext(path_str, max_lines) {

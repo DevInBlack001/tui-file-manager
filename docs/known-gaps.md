@@ -57,8 +57,8 @@ over from status.md; see [terminal-graphics.md](terminal-graphics.md).
 ## Test Coverage
 
 There are no unit tests for `core/transfer.rs`, `config` parsing, the theme
-loaders, key handling beyond the `Input` editor, or any preview renderer other
-than hex. See [testing.md](testing.md).
+loaders, key handling beyond the `Input` editor, or the image, video, PDF and
+directory preview renderers. See [testing.md](testing.md).
 
 ## Smaller Items
 

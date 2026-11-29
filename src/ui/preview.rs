@@ -65,7 +65,7 @@ pub fn render_preview(frame: &mut Frame, area: Rect, app: &App) {
         PreviewContent::AnsiText(v) | PreviewContent::ChafaLines(v) => {
             v.iter().map(|l| ansi::parse_line(l)).collect()
         }
-        PreviewContent::Text(v) | PreviewContent::HexDump(v) => {
+        PreviewContent::Text(v) => {
             v.iter().map(|l| Line::from(l.clone())).collect()
         }
         // Unreachable: handled by the early returns above. Kept as empty
@@ -180,8 +180,14 @@ fn render_glyph(frame: &mut Frame, area: Rect, glyph_lines: &[GlyphLine], theme:
     // not block-letter art - repeating its characters to scale it up just
     // reads as garbled ("AARRCCHHIIVVEE"), so only the art lines above it
     // are scaled; the caption stays single-scale beneath them.
-    let (art_lines, caption_lines) = if glyph_lines.len() > 1 {
-        glyph_lines.split_at(glyph_lines.len() - 1)
+    // Captions (type name, size) start at the blank separator line when there
+    // is one, otherwise at the last line.
+    let split = glyph_lines
+        .iter()
+        .position(|l| l.iter().all(|(s, _)| s.is_empty()))
+        .unwrap_or(glyph_lines.len().saturating_sub(1));
+    let (art_lines, caption_lines) = if glyph_lines.len() > 1 && split > 0 {
+        glyph_lines.split_at(split)
     } else {
         (glyph_lines, &glyph_lines[0..0])
     };
