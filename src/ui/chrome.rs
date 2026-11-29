@@ -17,8 +17,8 @@ use crate::ui::hit::{HitMap, Target, ToolbarBtn};
 /// Toolbar buttons in display order: (button, Nerd Font glyph, text label).
 /// Glyph codepoints were read from JetBrainsMonoNerdFont's cmap with fontTools
 /// (fa-arrow_left, fa-arrow_right, fa-arrow_up, fa-folder_plus, fa-list,
-/// fa-window_maximize, fa-moon_o).
-const BUTTONS: [(ToolbarBtn, &str, &str); 7] = [
+/// fa-window_maximize, fa-moon_o, fa-search_minus, fa-search_plus).
+const BUTTONS: [(ToolbarBtn, &str, &str); 9] = [
     (ToolbarBtn::Back, "\u{f060}", "Back"),
     (ToolbarBtn::Forward, "\u{f061}", "Fwd"),
     (ToolbarBtn::Up, "\u{f062}", "Up"),
@@ -26,6 +26,8 @@ const BUTTONS: [(ToolbarBtn, &str, &str); 7] = [
     (ToolbarBtn::View, "\u{f03a}", "View"),
     (ToolbarBtn::Layout, "\u{f2d0}", "Layout"),
     (ToolbarBtn::Theme, "\u{f186}", "Theme"),
+    (ToolbarBtn::ZoomOut, "\u{f010}", "Size-"),
+    (ToolbarBtn::ZoomIn, "\u{f00e}", "Size+"),
 ];
 
 fn text_width(s: &str) -> usize {

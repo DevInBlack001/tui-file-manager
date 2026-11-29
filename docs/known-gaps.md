@@ -18,6 +18,10 @@ drop when the terminal brackets the paste.
 
 Dragging a custom bookmark in the sidebar reorders it in memory only; custom bookmarks come from `config.toml` and fim never writes that file, so the order resets on restart.
 
+## Item Size Is Session-Only
+
+`+`, `-`, `Ctrl`+wheel and the toolbar size buttons change the item size in memory only. fim never writes `config.toml`, so the level resets to `ui.item_size` on restart. List-like views ignore negative levels, and `Ctrl+0` (reset) only works in terminals that report it.
+
 ## Pane Resizing Is Session-Only
 
 Dragging a pane divider changes `sidebar_width_pct` or `preview_width_pct` in memory only (clamped to 10-60 and 15-70). fim never writes `config.toml`, so the sizes reset on restart. In Top layout the sidebar divider is the horizontal seam and sets the sidebar height share. The rubber band selects by screen rows, so scrolling the list during a band does not re-anchor it.

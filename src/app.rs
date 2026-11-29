@@ -286,6 +286,9 @@ pub struct App {
     /// are peeked inline, toggled with `z`. Reset whenever the listing
     /// reloads so it never points at a directory no longer on screen.
     pub tree_expanded: Option<PathBuf>,
+    /// Item view size level (`config::ITEM_SIZE_MIN..=ITEM_SIZE_MAX`); starts
+    /// from `ui.item_size` and changes for this session only.
+    pub item_size: i8,
 
     pub show_hidden: bool,
     pub sort_key: SortKey,
@@ -426,6 +429,7 @@ impl App {
         let show_hidden = config.ui.show_hidden;
         let sort_key = config.ui.sort_key;
         let sort_reverse = config.ui.sort_reverse;
+        let item_size = crate::config::clamp_item_size(config.ui.item_size);
         let listing = crate::core::read_dir(&cwd, show_hidden, sort_key, sort_reverse);
 
         let mut recents = Recents::load(config.recents.max_entries);
@@ -444,6 +448,7 @@ impl App {
             cursor: 0,
             selected: HashSet::new(),
             tree_expanded: None,
+            item_size,
             show_hidden,
             sort_key,
             sort_reverse,
@@ -968,6 +973,13 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Right) => self.right_click(target, ev),
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+                if ev.modifiers.contains(KeyModifiers::CONTROL)
+                    && !matches!(target, Some(Target::SidebarItem(_))) =>
+            {
+                let d = if ev.kind == MouseEventKind::ScrollUp { 1 } else { -1 };
+                self.adjust_item_size(Some(d));
+            }
             MouseEventKind::ScrollDown => self.wheel(target, WHEEL_STEP),
             MouseEventKind::ScrollUp => self.wheel(target, -WHEEL_STEP),
             _ => {}
@@ -1566,6 +1578,8 @@ impl App {
                     ToolbarBtn::View => self.cycle_view_mode(),
                     ToolbarBtn::Layout => self.cycle_layout_mode(),
                     ToolbarBtn::Theme => self.refresh(),
+                    ToolbarBtn::ZoomOut => self.adjust_item_size(Some(-1)),
+                    ToolbarBtn::ZoomIn => self.adjust_item_size(Some(1)),
                 }
                 self.mark_dirty();
             }
@@ -2115,6 +2129,19 @@ impl App {
     fn cycle_layout_mode(&mut self) {
         self.config.ui.layout_mode = self.config.ui.layout_mode.next();
         self.set_status(format!("layout: {}", self.config.ui.layout_mode.label()));
+    }
+
+    /// Change the item view size by `delta` steps (clamped), or reset it to
+    /// the default when `delta` is `None`. Session-only.
+    pub fn adjust_item_size(&mut self, delta: Option<i8>) {
+        let next = match delta {
+            Some(d) => crate::config::clamp_item_size(self.item_size as i64 + d as i64),
+            None => 0,
+        };
+        self.item_size = next;
+        let bound = if next >= 0 { crate::config::ITEM_SIZE_MAX } else { crate::config::ITEM_SIZE_MIN };
+        self.set_status(format!("size {next}/{bound}"));
+        self.mark_dirty();
     }
 
     fn cycle_view_mode(&mut self) {
@@ -2709,6 +2736,9 @@ impl App {
             KeyCode::Tab => self.cycle_layout_mode(),
             KeyCode::Char('v') => self.cycle_view_mode(),
             KeyCode::Char('z') => self.toggle_tree_expand(),
+            KeyCode::Char('0') if key.modifiers.contains(KeyModifiers::CONTROL) => self.adjust_item_size(None),
+            KeyCode::Char('+') | KeyCode::Char('=') if !self.sidebar_focused => self.adjust_item_size(Some(1)),
+            KeyCode::Char('-') if !self.sidebar_focused => self.adjust_item_size(Some(-1)),
             KeyCode::Char('s') => self.cycle_sort(),
             KeyCode::Char('S') => self.toggle_sort_reverse(),
             KeyCode::Char('/') => {
@@ -3541,6 +3571,139 @@ mod mouse_tests {
         assert_ne!(app.hits.at(inner.x + 2, inner.y + 2), Some(Target::Row(1)));
         assert_eq!(app.hits.at(inner.x + 2, inner.y + 3), Some(Target::Row(1)));
         assert_eq!(app.hits.at(inner.x + 2, inner.y + 4), Some(Target::Row(2)));
+    }
+
+    #[test]
+    fn grid_columns_per_level() {
+        use crate::ui::filelist::{grid_cell_size, grid_cols};
+        assert_eq!(grid_cell_size(0), (20, 2));
+        assert_eq!(grid_cell_size(-2), (12, 2));
+        assert_eq!(grid_cell_size(3), (32, 5));
+        assert_eq!(grid_cols(120, 0), 6);
+        assert_eq!(grid_cols(120, -2), 10);
+        assert_eq!(grid_cols(120, 3), 3);
+        assert_eq!(grid_cols(5, 3), 1, "never zero columns");
+    }
+
+    #[test]
+    fn grid_hits_follow_the_item_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = fresh_hits_app(&dir);
+        app.config.ui.view_mode = crate::config::ViewMode::Grid;
+        app.item_size = 2;
+        let (_t, inner) = draw_app(&mut app, 160, 40);
+        let (w, h) = crate::ui::filelist::grid_cell_size(2);
+        let cols = crate::ui::filelist::grid_cols(inner.width, 2) as u16;
+        for k in 0..app.visible_entries().len() as u16 {
+            let x = inner.x + (k % cols) * w;
+            let y = inner.y + (k / cols) * h;
+            assert_eq!(app.hits.at(x + 1, y), Some(Target::Row(k as usize)), "cell {k} top");
+            assert_eq!(app.hits.at(x + w - 1, y + h - 1), Some(Target::Row(k as usize)), "cell {k} corner");
+        }
+    }
+
+    #[test]
+    fn list_hits_cover_spacer_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = fresh_hits_app(&dir);
+        app.item_size = 2;
+        let (_t, inner) = draw_app(&mut app, 160, 40);
+        for k in 0..app.visible_entries().len() as u16 {
+            for dy in 0..3 {
+                assert_eq!(app.hits.at(inner.x + 2, inner.y + k * 3 + dy), Some(Target::Row(k as usize)), "entry {k} line {dy}");
+            }
+        }
+    }
+
+    #[test]
+    fn negative_level_is_normal_height_for_list_views() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = fresh_hits_app(&dir);
+        app.item_size = -2;
+        let (_t, inner) = draw_app(&mut app, 160, 40);
+        assert_eq!(app.hits.at(inner.x + 2, inner.y + 1), Some(Target::Row(1)));
+    }
+
+    #[test]
+    fn tree_hits_with_spacers_and_peek() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = fresh_hits_app(&dir);
+        std::fs::write(dir.path().join("adir").join("f1"), b"x").unwrap();
+        app.config.ui.view_mode = crate::config::ViewMode::Tree;
+        app.tree_expanded = Some(dir.path().join("adir"));
+        app.item_size = 1;
+        let (_t, inner) = draw_app(&mut app, 160, 40);
+        // adir: lines 0-1, one peeked child on line 2, next entry from line 3.
+        assert_eq!(app.hits.at(inner.x + 2, inner.y + 1), Some(Target::Row(0)));
+        assert_ne!(app.hits.at(inner.x + 2, inner.y + 2), Some(Target::Row(1)));
+        assert_eq!(app.hits.at(inner.x + 2, inner.y + 3), Some(Target::Row(1)));
+        assert_eq!(app.hits.at(inner.x + 2, inner.y + 4), Some(Target::Row(1)));
+        assert_eq!(app.hits.at(inner.x + 2, inner.y + 5), Some(Target::Row(2)));
+    }
+
+    #[test]
+    fn size_keys_clamp_and_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let k = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        for _ in 0..10 {
+            app.on_key(k('+'));
+        }
+        assert_eq!(app.item_size, 3);
+        assert_eq!(app.status.as_ref().unwrap().text, "size 3/3");
+        app.on_key(k('-'));
+        assert_eq!(app.item_size, 2);
+        app.on_key(k('='));
+        assert_eq!(app.item_size, 3);
+        for _ in 0..10 {
+            app.on_key(k('-'));
+        }
+        assert_eq!(app.item_size, -2);
+        assert_eq!(app.status.as_ref().unwrap().text, "size -2/-2");
+        app.on_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::CONTROL));
+        assert_eq!(app.item_size, 0);
+    }
+
+    #[test]
+    fn size_keys_ignored_in_sidebar_and_text_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.sidebar_focused = true;
+        app.on_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
+        assert_eq!(app.item_size, 0);
+        app.sidebar_focused = false;
+        app.mode = Mode::Search;
+        app.on_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
+        assert_eq!(app.item_size, 0);
+        assert_eq!(app.filter, "+");
+    }
+
+    #[test]
+    fn ctrl_wheel_zooms_and_plain_wheel_moves_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.on_mouse(ev(MouseEventKind::ScrollUp, 3, 1, KeyModifiers::CONTROL));
+        assert_eq!(app.item_size, 1);
+        assert_eq!(app.cursor, 0);
+        app.on_mouse(ev(MouseEventKind::ScrollDown, 3, 1, KeyModifiers::CONTROL));
+        app.on_mouse(ev(MouseEventKind::ScrollDown, 3, 1, KeyModifiers::CONTROL));
+        assert_eq!(app.item_size, -1);
+        app.on_mouse(ev(MouseEventKind::ScrollDown, 3, 1, KeyModifiers::NONE));
+        assert_eq!(app.item_size, -1);
+        assert_eq!(app.cursor, 3);
+    }
+
+    #[test]
+    fn zoom_toolbar_buttons_adjust_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.hits.push(Rect::new(40, 0, 3, 1), Target::Toolbar(ToolbarBtn::ZoomIn));
+        app.hits.push(Rect::new(44, 0, 3, 1), Target::Toolbar(ToolbarBtn::ZoomOut));
+        app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 41, 0, KeyModifiers::NONE));
+        assert_eq!(app.item_size, 1);
+        app.on_mouse(ev(MouseEventKind::Up(MouseButton::Left), 41, 0, KeyModifiers::NONE));
+        app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 45, 0, KeyModifiers::NONE));
+        assert_eq!(app.item_size, 0);
     }
 
     #[test]

@@ -173,11 +173,38 @@ enum TableStyle {
     Detailed,
 }
 
+/// Height in screen rows of one entry in the list-like views: the glyph row
+/// plus one blank spacer row per size step above 0. Levels below 0 behave as
+/// 0 here.
+pub fn list_row_height(level: i8) -> u16 {
+    1 + level.max(0) as u16
+}
+
+/// Grid cell (width, height) in columns and rows for a size level. Width
+/// grows by 4 columns per step from 20; height grows by one row per step
+/// above 0 (the icon block gets the extra rows).
+pub fn grid_cell_size(level: i8) -> (u16, u16) {
+    let level = crate::config::clamp_item_size(level as i64);
+    let w = (GRID_CELL_WIDTH as i16 + 4 * level as i16) as u16;
+    (w, GRID_CELL_HEIGHT + level.max(0) as u16)
+}
+
+/// Number of grid columns that fit `width` at a size level.
+pub fn grid_cols(width: u16, level: i8) -> usize {
+    (width / grid_cell_size(level).0).max(1) as usize
+}
+
 fn render_table(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entries: &[&Entry], style: TableStyle, hits: &mut HitMap) {
-    let visible_height = inner.height as usize;
+    let row_h = list_row_height(app.item_size);
+    let visible_height = (inner.height / row_h).max(1) as usize;
     let (start, end) = scroll_window(app.cursor, entries.len(), visible_height);
     for i in 0..(end - start) {
-        hits.push(Rect::new(inner.x, inner.y + i as u16, inner.width, 1), Target::Row(start + i));
+        let y = i as u16 * row_h;
+        if y >= inner.height {
+            break;
+        }
+        let h = row_h.min(inner.height - y);
+        hits.push(Rect::new(inner.x, inner.y + y, inner.width, h), Target::Row(start + i));
     }
     // The scrollbar rides on the right border of the list pane.
     let bar = Rect::new(inner.x + inner.width, inner.y, 1, inner.height);
@@ -202,6 +229,7 @@ fn render_table(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entrie
                 app.config.ui.show_icons,
                 &style,
             )
+            .bottom_margin(row_h - 1)
         })
         .collect();
 
@@ -272,8 +300,9 @@ const GRID_CELL_WIDTH: u16 = 20;
 const GRID_CELL_HEIGHT: u16 = 2;
 
 fn render_grid(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entries: &[&Entry], hits: &mut HitMap) {
-    let cols = (inner.width / GRID_CELL_WIDTH).max(1) as usize;
-    let visible_rows = (inner.height / GRID_CELL_HEIGHT).max(1) as usize;
+    let (cell_w, cell_h) = grid_cell_size(app.item_size);
+    let cols = grid_cols(inner.width, app.item_size);
+    let visible_rows = (inner.height / cell_h).max(1) as usize;
     let total_rows = entries.len().div_ceil(cols);
     let cursor_row = app.cursor / cols;
     let (start_row, end_row) = scroll_window(cursor_row, total_rows, visible_rows);
@@ -282,13 +311,13 @@ fn render_grid(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entries
 
     let row_areas = Layout::default()
         .direction(Direction::Vertical)
-        .constraints(vec![Constraint::Length(GRID_CELL_HEIGHT); end_row - start_row])
+        .constraints(vec![Constraint::Length(cell_h); end_row - start_row])
         .split(inner);
 
     for (r, row_area) in row_areas.iter().enumerate() {
         let col_areas = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints(vec![Constraint::Length(GRID_CELL_WIDTH); cols])
+            .constraints(vec![Constraint::Length(cell_w); cols])
             .split(*row_area);
 
         for (c, cell_area) in col_areas.iter().enumerate() {
@@ -337,10 +366,15 @@ fn render_grid_cell(
     let icon = if show_icons { icon_for(entry) } else { "" };
     let name = truncate_chars(&entry.display_name(), (area.width as usize).saturating_sub(1));
 
-    let lines = vec![
-        Line::from(Span::styled(icon, style)),
-        Line::from(Span::styled(name, style)),
-    ];
+    // The icon sits in the middle of the block above the name; extra height
+    // from a larger size level goes to that block.
+    let block = area.height.saturating_sub(1) as usize;
+    let mut lines: Vec<Line> = Vec::with_capacity(area.height as usize);
+    for r in 0..block {
+        let text = if r == block.saturating_sub(1) / 2 { icon } else { "" };
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+    lines.push(Line::from(Span::styled(name, style)));
     frame.render_widget(Paragraph::new(lines).style(style), area);
 }
 
@@ -361,17 +395,21 @@ fn truncate_chars(s: &str, max: usize) -> String {
 // ---------------------------------------------------------------------------
 
 fn render_tree(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entries: &[&Entry], hits: &mut HitMap) {
-    let visible_height = inner.height as usize;
+    let row_h = list_row_height(app.item_size);
+    let visible_height = (inner.height / row_h).max(1) as usize;
     let (start, end) = scroll_window(app.cursor, entries.len(), visible_height);
 
     let mut rows: Vec<Row> = Vec::new();
+    // Screen lines used so far: entries take `row_h` lines, peeked children
+    // one each and push later entries down.
+    let mut y: u16 = 0;
     for (i, entry) in entries[start..end].iter().enumerate() {
         let real_idx = start + i;
-        // Every table row is one line tall, so the row count so far is the
-        // screen offset; peeked children push later entries down.
-        if rows.len() < visible_height {
-            hits.push(Rect::new(inner.x, inner.y + rows.len() as u16, inner.width, 1), Target::Row(real_idx));
+        if y < inner.height {
+            let h = row_h.min(inner.height - y);
+            hits.push(Rect::new(inner.x, inner.y + y, inner.width, h), Target::Row(real_idx));
         }
+        y = y.saturating_add(row_h);
         rows.push(row_for_entry(
             entry,
             RowState {
@@ -382,7 +420,8 @@ fn render_tree(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entries
             theme,
             app.config.ui.show_icons,
             &TableStyle::List,
-        ));
+        )
+        .bottom_margin(row_h - 1));
 
         if entry.is_dir && app.tree_expanded.as_deref() == Some(entry.path.as_path()) {
             // A distinct theme color for peeked children: `theme.blue` is the
@@ -392,6 +431,7 @@ fn render_tree(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entries
             // dropped - it's a terminal rendering attribute that can render
             // as nearly invisible depending on the terminal/theme.
             for child_name in read_child_names(&entry.path) {
+                y = y.saturating_add(1);
                 rows.push(Row::new(vec![Line::from(Span::styled(
                     format!("    \u{2514}\u{2500} {child_name}"),
                     Style::default().fg(theme.cyan),

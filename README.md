@@ -93,6 +93,7 @@ Run `fim` from any directory. Press `?` at any time for the full keybinding refe
 | `Tab` | Cycle layout (sidebar left/right/top, hidden sidebar, hidden preview) |
 | `v` | Cycle view (list, compact, detailed, grid, tree, columns) |
 | `z` | Tree view: peek/collapse the focused directory's children inline |
+| `+` / `=`, `-` | Bigger / smaller items (levels -2 to 3; grid cells grow in both directions, list-like views add one spacer row per level above 0). `Ctrl+0` resets where the terminal reports it. Session only |
 | `/` | Search / filter |
 | `e` | Open in `nvim` (or `$EDITOR`) |
 | `o` | Open with `xdg-open` |
@@ -120,7 +121,8 @@ Run `fim` from any directory. Press `?` at any time for the full keybinding refe
 |---|---|
 | Click a row | Move the cursor there; double-click opens it |
 | Click a sidebar item or breadcrumb segment | Go there (the last breadcrumb segment opens the goto prompt) |
-| Click a toolbar button | Back, forward, up, new folder, cycle view, cycle layout, refresh listing and theme |
+| Click a toolbar button | Back, forward, up, new folder, cycle view, cycle layout, refresh listing and theme, smaller items, bigger items |
+| `Ctrl` + wheel | Bigger (up) or smaller (down) items |
 | Wheel | Scroll the file list or sidebar under the pointer (also the Trash and Open with pickers). The preview pane does not scroll |
 | Click or drag the file list scrollbar | Jump to that position and scroll proportionally (only the file list has a scrollbar) |
 | Right-click a row, blank space or a device | Context menu (Open, Open with, Copy, Cut, Paste, Rename, Move to Trash, Properties, New Folder, Eject) |
@@ -147,6 +149,7 @@ layout_mode         = "left"    # left | right | top | no_sidebar | no_preview |
 sidebar_row_spacing = 1         # blank rows between sidebar entries
 show_icons          = true      # Nerd Font type icons; needs a Nerd Font in the terminal
 view_mode           = "list"    # list | compact | detailed | grid | tree | columns
+item_size           = 0         # item view size, -2 to 3 (clamped); + / - and Ctrl+wheel change it live
 
 [preview]
 enabled          = true

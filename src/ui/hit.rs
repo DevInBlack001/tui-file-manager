@@ -13,6 +13,8 @@ pub enum ToolbarBtn {
     View,
     Layout,
     Theme,
+    ZoomOut,
+    ZoomIn,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

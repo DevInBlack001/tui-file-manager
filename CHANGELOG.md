@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Rubber-band selection by dragging on blank list space (`Ctrl` adds to the selection).
 - Draggable pane dividers for the sidebar and preview (this session only).
 - ZFS support in the sidebar. Mounted ZFS datasets appear as devices. `E` (or the right-click Eject item) on one asks for confirmation, then runs `zpool export` on its pool in the background and reports when it is safe to unplug. `I` with the sidebar focused lists importable pools and imports the chosen one. Both go through `pkexec` so the desktop authentication prompt appears; `-f` is never used.
+- Item view size: `+`/`=` and `-` (not in the sidebar or text prompts), `Ctrl`+wheel and two toolbar buttons make items bigger or smaller (`ui.item_size`, -2 to 3, default 0, clamped on load; `Ctrl+0` resets). Grid cells scale in width (4 columns per step) and height; list, compact, detailed, tree and columns views add one spacer row per step above 0 and ignore negative levels. The level shows briefly in the status bar. Changes last for the session.
 - `docs/performance.md` with the measurements and the method to repeat them.
 
 ### Changed

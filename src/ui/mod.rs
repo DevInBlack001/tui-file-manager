@@ -51,6 +51,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             ("Tab", "cycle layout (sidebar left/right/top, hidden, disks panel)"),
             ("v", "cycle view (list/compact/detailed/grid/tree/columns)"),
             ("z", "tree view: peek/collapse focused directory"),
+            ("+ / -, Ctrl+wheel", "bigger / smaller items (Ctrl+0 resets; this session only)"),
             ("R, F5", "refresh listing + theme"),
             ("?", "toggle this help"),
         ],

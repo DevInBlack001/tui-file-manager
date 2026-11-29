@@ -186,6 +186,18 @@ pub struct UiConfig {
     pub view_mode: ViewMode,
     /// Show the toolbar and breadcrumb rows (hidden automatically on small terminals).
     pub toolbar: bool,
+    /// Item view size level, `ITEM_SIZE_MIN..=ITEM_SIZE_MAX` (0 is the
+    /// default size). Clamped on load.
+    pub item_size: i64,
+}
+
+/// Smallest and largest item size level.
+pub const ITEM_SIZE_MIN: i8 = -2;
+pub const ITEM_SIZE_MAX: i8 = 3;
+
+/// Clamp any integer to the valid item size range.
+pub fn clamp_item_size(level: i64) -> i8 {
+    level.clamp(ITEM_SIZE_MIN as i64, ITEM_SIZE_MAX as i64) as i8
 }
 
 impl Default for UiConfig {
@@ -201,6 +213,7 @@ impl Default for UiConfig {
             show_icons:          true,
             view_mode:           ViewMode::List,
             toolbar:             true,
+            item_size:           0,
         }
     }
 }
@@ -352,6 +365,7 @@ sidebar_row_spacing = 1         # blank rows between sidebar entries
 show_icons          = true
 view_mode           = "list"    # list | compact | detailed | grid | tree | columns
 toolbar             = true      # toolbar + breadcrumb rows (auto-hidden on small terminals)
+item_size           = 0         # item view size, -2 to 3 (+/- and Ctrl+wheel adjust it live)
 
 [preview]
 enabled          = true
@@ -441,6 +455,7 @@ pub fn load_or_default() -> Config {
 
     // Expand ~/... and $HOME/... in path fields.
     expand_all_paths(&mut cfg, &home);
+    cfg.ui.item_size = clamp_item_size(cfg.ui.item_size) as i64;
 
     cfg
 }
@@ -452,4 +467,27 @@ fn read_capped(path: &std::path::Path, max_bytes: u64) -> Result<String, std::io
     let mut buf = String::new();
     f.take(max_bytes).read_to_string(&mut buf)?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn item_size_clamps_to_range() {
+        assert_eq!(clamp_item_size(0), 0);
+        assert_eq!(clamp_item_size(-99), ITEM_SIZE_MIN);
+        assert_eq!(clamp_item_size(99), ITEM_SIZE_MAX);
+        assert_eq!(clamp_item_size(i64::MIN), ITEM_SIZE_MIN);
+        assert_eq!(clamp_item_size(i64::MAX), ITEM_SIZE_MAX);
+    }
+
+    #[test]
+    fn item_size_parses_and_defaults() {
+        let cfg: Config = toml::from_str("[ui]\nitem_size = 2\n").unwrap();
+        assert_eq!(cfg.ui.item_size, 2);
+        let cfg: Config = toml::from_str("[ui]\nitem_size = 400\n").unwrap();
+        assert_eq!(clamp_item_size(cfg.ui.item_size), ITEM_SIZE_MAX);
+        assert_eq!(Config::default().ui.item_size, 0);
+    }
 }
