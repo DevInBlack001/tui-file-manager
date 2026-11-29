@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -150,6 +151,26 @@ pub enum Mode {
     ContextMenu { items: Vec<MenuAction>, selected: usize, at: (u16, u16) },
     /// Copy/Move/Cancel choice after dropping `paths` onto folder `dest`.
     DropChoice { paths: Vec<PathBuf>, dest: PathBuf },
+    /// Confirm `zpool export <pool>` (unmounts every dataset in the pool).
+    ConfirmZfsExport { pool: String },
+    /// Importable ZFS pools to choose from.
+    ZfsImportPicker { pools: Vec<String>, selected: usize },
+}
+
+/// Where Eject on a sidebar device goes.
+#[derive(Debug, PartialEq, Eq)]
+enum EjectRoute {
+    /// ZFS device: export this pool.
+    Zfs(String),
+    /// Everything else: `gio mount -u`.
+    Gio,
+}
+
+fn eject_route(bm: &Bookmark) -> EjectRoute {
+    match bm.zfs_dataset.as_deref().and_then(crate::core::zfs::pool_from_dataset) {
+        Some(pool) => EjectRoute::Zfs(pool.to_string()),
+        None => EjectRoute::Gio,
+    }
 }
 
 /// One entry of the right-click context menu.
@@ -164,6 +185,8 @@ pub enum MenuAction {
     Trash,
     Properties,
     NewFolder,
+    /// Sidebar device: eject/unmount (ZFS: export the pool).
+    Eject,
 }
 
 impl MenuAction {
@@ -178,6 +201,7 @@ impl MenuAction {
             MenuAction::Trash => "Move to Trash",
             MenuAction::Properties => "Properties",
             MenuAction::NewFolder => "New Folder",
+            MenuAction::Eject => "Eject",
         }
     }
 }
@@ -196,6 +220,9 @@ enum BgMsg {
     Compressed { n: usize, name: String, result: OpResult },
     /// Payload validation of a large drop finished.
     DropChecked { paths: Vec<PathBuf>, dest: PathBuf, result: Result<(), String> },
+    ZfsExported { pool: String, result: Result<(), String> },
+    ZfsListed(Result<Vec<String>, String>),
+    ZfsImported { pool: String, result: Result<(), String> },
 }
 
 /// How long a finished-action message stays in the status bar.
@@ -248,6 +275,8 @@ pub struct App {
     pub bookmarks: Bookmarks,
     pub transfer: TransferClient,
     mtp_mount_attempts: HashSet<String>,
+    /// Runs privileged `zpool` commands; replaced by a fake in tests.
+    pub(crate) zfs_runner: Arc<dyn crate::core::zfs::ZfsRunner>,
     bg_tx: Sender<BgMsg>,
     bg_rx: Receiver<BgMsg>,
     job_busy: bool,
@@ -399,6 +428,7 @@ impl App {
             bookmarks,
             transfer,
             mtp_mount_attempts: HashSet::new(),
+            zfs_runner: Arc::new(crate::core::zfs::PkexecRunner),
             bg_tx,
             bg_rx,
             job_busy: false,
@@ -673,6 +703,39 @@ impl App {
                         Err(e) => self.set_error(e),
                     }
                 }
+                BgMsg::ZfsExported { pool, result } => {
+                    self.tasks_running = self.tasks_running.saturating_sub(1);
+                    match result {
+                        Ok(()) => {
+                            self.set_status(format!("exported pool {pool}, safe to unplug"));
+                            // Let the next poll drop the unmounted datasets.
+                            self.mounts_poll_at = Instant::now() - MOUNTS_EVERY;
+                        }
+                        Err(e) => self.set_error(e),
+                    }
+                }
+                BgMsg::ZfsListed(result) => {
+                    self.tasks_running = self.tasks_running.saturating_sub(1);
+                    match result {
+                        Ok(pools) if pools.is_empty() => self.set_status("no importable ZFS pools".to_string()),
+                        Ok(pools) if matches!(self.mode, Mode::Normal) => {
+                            self.mode = Mode::ZfsImportPicker { pools, selected: 0 };
+                            self.status = None;
+                        }
+                        Ok(_) => {}
+                        Err(e) => self.set_error(e),
+                    }
+                }
+                BgMsg::ZfsImported { pool, result } => {
+                    self.tasks_running = self.tasks_running.saturating_sub(1);
+                    match result {
+                        Ok(()) => {
+                            self.set_status(format!("imported pool {pool}"));
+                            self.mounts_poll_at = Instant::now() - MOUNTS_EVERY;
+                        }
+                        Err(e) => self.set_error(e),
+                    }
+                }
                 BgMsg::Compressed { n, name, result } => {
                     self.tasks_running = self.tasks_running.saturating_sub(1);
                     self.report_op(result, format!("compressed {n} item(s) into '{name}'"));
@@ -797,6 +860,10 @@ impl App {
             self.drop_mouse(ev);
             return Action::None;
         }
+        if matches!(self.mode, Mode::ConfirmZfsExport { .. } | Mode::ZfsImportPicker { .. }) {
+            self.zfs_mouse(ev);
+            return Action::None;
+        }
         if !matches!(self.mode, Mode::Normal) {
             // Hit regions belong to the screen under the overlay; ignore
             // them. The Trash and Open-with pickers let the wheel move their
@@ -885,6 +952,7 @@ impl App {
                 MenuAction::Trash,
                 MenuAction::Properties,
             ],
+            Some(Target::SidebarItem(i)) if self.is_device_index(i) => vec![MenuAction::Eject],
             _ => vec![MenuAction::NewFolder, MenuAction::Paste],
         }
     }
@@ -895,6 +963,8 @@ impl App {
         match &self.mode {
             Mode::ContextMenu { items, at, .. } => Some(crate::ui::menu::popup_rect(items, *at, self.screen)),
             Mode::DropChoice { .. } => Some(crate::ui::menu::drop_popup_rect(self.screen)),
+            Mode::ConfirmZfsExport { .. } => Some(crate::ui::menu::zfs_confirm_rect(self.screen)),
+            Mode::ZfsImportPicker { pools, .. } => Some(crate::ui::menu::zfs_picker_rect(pools.len(), self.screen)),
             Mode::Normal if matches!(self.drag, DragState::Resize { .. }) => Some(self.screen),
             Mode::Normal if matches!(self.drag, DragState::Band { .. }) => self.band_rect(),
             Mode::Normal => self.ghost_label().map(|l| crate::ui::menu::ghost_rect(&l, self.mouse_pos, self.screen)),
@@ -930,6 +1000,9 @@ impl App {
                 self.set_cursor(i);
             }
             Some(Target::ListBlank) => {}
+            Some(Target::SidebarItem(i)) if self.is_device_index(i) => {
+                self.sidebar_cursor = i;
+            }
             _ => return,
         }
         let items = self.menu_items_for(target);
@@ -1251,7 +1324,7 @@ impl App {
         self.hover = None;
         self.mark_dirty();
         let (mode, is_move) = match choice {
-            PopupBtn::Cancel => return,
+            PopupBtn::Cancel | PopupBtn::Confirm => return,
             PopupBtn::Copy => ("copy", false),
             PopupBtn::Move => ("move", true),
         };
@@ -1357,6 +1430,7 @@ impl App {
             MenuAction::Rename => self.begin_rename(),
             MenuAction::Trash => self.trash_selection(),
             MenuAction::NewFolder => self.mode = Mode::Prompt(PromptKind::Mkdir, Input::default()),
+            MenuAction::Eject => self.eject_sidebar_cursor(),
             // There is no focusable stats pane or properties dialog; the
             // stats panel under the preview already shows the focused entry.
             MenuAction::Properties => self.set_status("properties: see the stats panel under the preview".to_string()),
@@ -1743,17 +1817,135 @@ impl App {
         (devices_start..devices_end).contains(&self.sidebar_cursor)
     }
 
-    /// `E` while the sidebar is focused on a device: eject/unmount it.
+    /// Whether flattened-bookmark index `i` is an ejectable device.
+    fn is_device_index(&self, i: usize) -> bool {
+        let start = self.bookmarks.sections.len() + self.bookmarks.custom.len();
+        (start..start + self.bookmarks.devices.len()).contains(&i)
+    }
+
+    /// `E` while the sidebar is focused on a device: eject/unmount it. ZFS
+    /// devices ask for confirmation, then export their pool; everything
+    /// else goes through `gio mount -u`.
     fn eject_sidebar_cursor(&mut self) {
         if !self.sidebar_cursor_is_device() {
             self.set_status("only devices can be ejected".to_string());
             return;
         }
-        let target = self.flattened_bookmarks().get(self.sidebar_cursor).map(|bm| (bm.name.clone(), bm.path.clone()));
-        let Some((name, path)) = target else { return };
-        match crate::core::mounts::eject(&path) {
-            Ok(()) => self.set_status(format!("ejecting {name}...")),
-            Err(e) => self.set_error(e),
+        let Some(bm) = self.flattened_bookmarks().get(self.sidebar_cursor).map(|bm| (*bm).clone()) else { return };
+        match eject_route(&bm) {
+            EjectRoute::Zfs(pool) => self.mode = Mode::ConfirmZfsExport { pool },
+            EjectRoute::Gio => match crate::core::mounts::eject(&bm.path) {
+                Ok(()) => self.set_status(format!("ejecting {}...", bm.name)),
+                Err(e) => self.set_error(e),
+            },
+        }
+    }
+
+    fn handle_zfs_confirm_key(&mut self, key: KeyEvent, pool: String) {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.run_zfs_confirm(PopupBtn::Confirm, pool),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.run_zfs_confirm(PopupBtn::Cancel, pool),
+            _ => self.mode = Mode::ConfirmZfsExport { pool },
+        }
+    }
+
+    fn run_zfs_confirm(&mut self, choice: PopupBtn, pool: String) {
+        self.mode = Mode::Normal;
+        self.hover = None;
+        self.mark_dirty();
+        if choice != PopupBtn::Confirm {
+            return;
+        }
+        let runner = Arc::clone(&self.zfs_runner);
+        let tx = self.bg_tx.clone();
+        self.tasks_running += 1;
+        self.set_live(format!("exporting pool {pool} (authenticate if asked)..."));
+        std::thread::spawn(move || {
+            let result = crate::core::zfs::export_pool(runner.as_ref(), &pool);
+            let _ = tx.send(BgMsg::ZfsExported { pool, result });
+        });
+    }
+
+    /// `I` with the sidebar focused: list importable pools in the background.
+    fn begin_zfs_import(&mut self) {
+        let runner = Arc::clone(&self.zfs_runner);
+        let tx = self.bg_tx.clone();
+        self.tasks_running += 1;
+        self.set_live("looking for importable ZFS pools (authenticate if asked)...".to_string());
+        std::thread::spawn(move || {
+            let _ = tx.send(BgMsg::ZfsListed(crate::core::zfs::list_importable(runner.as_ref())));
+        });
+    }
+
+    fn handle_zfs_picker_key(&mut self, key: KeyEvent, pools: Vec<String>, selected: usize) {
+        let last = pools.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => self.mode = Mode::ZfsImportPicker { selected: (selected + 1).min(last), pools },
+            KeyCode::Char('k') | KeyCode::Up => self.mode = Mode::ZfsImportPicker { selected: selected.saturating_sub(1), pools },
+            KeyCode::Enter => match pools.get(selected).cloned() {
+                Some(pool) => self.run_zfs_import(pool),
+                None => self.mode = Mode::Normal,
+            },
+            KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
+            _ => self.mode = Mode::ZfsImportPicker { pools, selected },
+        }
+        self.mark_dirty();
+    }
+
+    fn run_zfs_import(&mut self, pool: String) {
+        self.mode = Mode::Normal;
+        self.hover = None;
+        self.mark_dirty();
+        let runner = Arc::clone(&self.zfs_runner);
+        let tx = self.bg_tx.clone();
+        self.tasks_running += 1;
+        self.set_live(format!("importing pool {pool} (authenticate if asked)..."));
+        std::thread::spawn(move || {
+            let result = crate::core::zfs::import_pool(runner.as_ref(), &pool);
+            let _ = tx.send(BgMsg::ZfsImported { pool, result });
+        });
+    }
+
+    /// Mouse for the export confirmation and the import picker.
+    fn zfs_mouse(&mut self, ev: MouseEvent) {
+        let target = self.hits.at(ev.column, ev.row);
+        let hover = target.filter(|t| matches!(t, Target::PopupButton(_) | Target::PickerItem(_)));
+        if hover != self.hover {
+            self.hover = hover;
+            self.mark_dirty();
+        }
+        match ev.kind {
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let step: isize = if ev.kind == MouseEventKind::ScrollDown { 1 } else { -1 };
+                if let Mode::ZfsImportPicker { pools, selected } = &mut self.mode {
+                    if !pools.is_empty() {
+                        *selected = (*selected as isize + step).clamp(0, pools.len() as isize - 1) as usize;
+                        self.mark_dirty();
+                    }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => match (&self.mode, target) {
+                (Mode::ConfirmZfsExport { pool }, Some(Target::PopupButton(b))) => {
+                    let pool = pool.clone();
+                    self.run_zfs_confirm(b, pool);
+                }
+                (Mode::ZfsImportPicker { pools, .. }, Some(Target::PickerItem(i))) => {
+                    if let Some(pool) = pools.get(i).cloned() {
+                        self.run_zfs_import(pool);
+                    }
+                }
+                _ => {
+                    let inside = self.overlay_rect().is_some_and(|r| {
+                        ev.column >= r.x && ev.column < r.right() && ev.row >= r.y && ev.row < r.bottom()
+                    });
+                    if !inside {
+                        self.mode = Mode::Normal;
+                        self.hover = None;
+                        self.mark_dirty();
+                    }
+                }
+            },
+            _ => {}
         }
     }
 
@@ -2341,6 +2533,8 @@ impl App {
             Mode::Trash { items, selected, marked } => self.handle_trash_key(key, items, selected, marked),
             Mode::ContextMenu { items, selected, at } => self.handle_menu_key(key, items, selected, at),
             Mode::DropChoice { paths, dest } => self.handle_drop_key(key, paths, dest),
+            Mode::ConfirmZfsExport { pool } => self.handle_zfs_confirm_key(key, pool),
+            Mode::ZfsImportPicker { pools, selected } => self.handle_zfs_picker_key(key, pools, selected),
         }
         Action::None
     }
@@ -2373,6 +2567,7 @@ impl App {
                 self.sidebar_cursor = 0;
             }
             KeyCode::Char('E') if self.sidebar_focused => self.eject_sidebar_cursor(),
+            KeyCode::Char('I') if self.sidebar_focused => self.begin_zfs_import(),
             KeyCode::Char('~') => {
                 let home = self.xdg.home.clone();
                 self.navigate_to(home);
@@ -3508,7 +3703,7 @@ mod mouse_tests {
 
     fn sidebar_app(dir: &tempfile::TempDir) -> App {
         let mut app = dnd_app(dir);
-        let mk = |n: &str, p: PathBuf| Bookmark { name: n.into(), path: p, exists: true, is_recents: false, icon: None, disk_percent: None };
+        let mk = |n: &str, p: PathBuf| Bookmark { name: n.into(), path: p, exists: true, is_recents: false, icon: None, disk_percent: None, zfs_dataset: None };
         app.bookmarks.custom = vec![
             mk("one", dir.path().join("adir")),
             mk("two", dir.path().join("adir").join("sub")),
@@ -4076,5 +4271,239 @@ mod mouse_tests {
         assert!(!app.overlay_over_preview());
         app.drag = DragState::Resize { which: Divider::Sidebar };
         assert!(app.overlay_over_preview());
+    }
+
+    // ---- ZFS eject and import ----
+
+    use crate::core::zfs::tests::FakeRunner;
+    use std::sync::Arc;
+
+    fn zfs_bm(dataset: Option<&str>, name: &str, dir: &tempfile::TempDir) -> Bookmark {
+        Bookmark {
+            name: name.into(),
+            path: dir.path().to_path_buf(),
+            exists: true,
+            is_recents: false,
+            icon: None,
+            disk_percent: None,
+            zfs_dataset: dataset.map(str::to_string),
+        }
+    }
+
+    /// App with one ZFS device (and one plain device) in the sidebar, the
+    /// sidebar focused on the first, and a fake runner.
+    fn zfs_app(dir: &tempfile::TempDir, runner: Arc<FakeRunner>) -> App {
+        let mut app = dnd_app(dir);
+        app.zfs_runner = runner;
+        app.bookmarks.devices = vec![zfs_bm(Some("tank/media"), "tank media", dir), zfs_bm(None, "usb", dir)];
+        app.sidebar_focused = true;
+        app.sidebar_cursor = app.bookmarks.sections.len() + app.bookmarks.custom.len();
+        app
+    }
+
+    fn wait_bg(app: &mut App) {
+        for _ in 0..200 {
+            app.poll_background();
+            if app.status.as_ref().is_some_and(|s| !s.live) || matches!(app.mode, Mode::ZfsImportPicker { .. }) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("background result never arrived");
+    }
+
+    #[test]
+    fn eject_route_by_fstype() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(eject_route(&zfs_bm(Some("tank/media"), "a", &dir)), EjectRoute::Zfs("tank".to_string()));
+        assert_eq!(eject_route(&zfs_bm(None, "a", &dir)), EjectRoute::Gio);
+        assert_eq!(eject_route(&zfs_bm(Some("-bad/x"), "a", &dir)), EjectRoute::Gio);
+    }
+
+    #[test]
+    fn e_on_zfs_device_opens_confirm_without_running_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Arc::new(FakeRunner::ok(""));
+        let mut app = zfs_app(&dir, r.clone());
+        app.on_key(key(KeyCode::Char('E')));
+        assert!(matches!(&app.mode, Mode::ConfirmZfsExport { pool } if pool == "tank"));
+        assert!(r.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn confirm_exports_in_background_and_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Arc::new(FakeRunner::ok(""));
+        let mut app = zfs_app(&dir, r.clone());
+        app.on_key(key(KeyCode::Char('E')));
+        app.on_key(key(KeyCode::Char('y')));
+        assert!(matches!(app.mode, Mode::Normal));
+        wait_bg(&mut app);
+        assert_eq!(*r.calls.lock().unwrap(), vec![vec!["export".to_string(), "tank".to_string()]]);
+        let st = app.status.as_ref().unwrap();
+        assert!(!st.is_error);
+        assert_eq!(st.text, "exported pool tank, safe to unplug");
+    }
+
+    #[test]
+    fn enter_also_confirms() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Arc::new(FakeRunner::ok(""));
+        let mut app = zfs_app(&dir, r.clone());
+        app.on_key(key(KeyCode::Char('E')));
+        app.on_key(key(KeyCode::Enter));
+        wait_bg(&mut app);
+        assert_eq!(r.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cancel_keys_never_run_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Arc::new(FakeRunner::ok(""));
+        let mut app = zfs_app(&dir, r.clone());
+        for k in [KeyCode::Char('n'), KeyCode::Esc] {
+            app.on_key(key(KeyCode::Char('E')));
+            app.on_key(key(k));
+            assert!(matches!(app.mode, Mode::Normal));
+        }
+        app.on_key(key(KeyCode::Char('E')));
+        app.on_key(key(KeyCode::Char('x')));
+        assert!(matches!(app.mode, Mode::ConfirmZfsExport { .. }), "unknown keys leave it open");
+        assert!(r.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn export_failure_shows_first_stderr_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Arc::new(FakeRunner::failed(1, "cannot export 'tank': pool is busy\nsecond\n"));
+        let mut app = zfs_app(&dir, r);
+        app.on_key(key(KeyCode::Char('E')));
+        app.on_key(key(KeyCode::Char('y')));
+        wait_bg(&mut app);
+        let st = app.status.as_ref().unwrap();
+        assert!(st.is_error);
+        assert_eq!(st.text, "cannot export 'tank': pool is busy");
+    }
+
+    #[test]
+    fn missing_zfs_reports_gracefully() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Arc::new(FakeRunner::new(Err("zfs not installed".into())));
+        let mut app = zfs_app(&dir, r);
+        app.on_key(key(KeyCode::Char('E')));
+        app.on_key(key(KeyCode::Char('y')));
+        wait_bg(&mut app);
+        assert_eq!(app.status.as_ref().unwrap().text, "zfs not installed");
+    }
+
+    #[test]
+    fn confirm_popup_buttons_by_mouse() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Arc::new(FakeRunner::ok(""));
+        let mut app = zfs_app(&dir, r.clone());
+        let find = |app: &App, b: PopupBtn| {
+            let rect = crate::ui::menu::drop_popup_rect(app.screen);
+            (0..app.screen.width)
+                .flat_map(|x| (0..app.screen.height).map(move |y| (x, y)))
+                .find(|&(x, y)| app.hits.at(x, y) == Some(Target::PopupButton(b)) && rect.width > 0)
+                .unwrap()
+        };
+        app.mode = Mode::ConfirmZfsExport { pool: "tank".into() };
+        let _ = draw_app(&mut app, 80, 24);
+        let cancel = find(&app, PopupBtn::Cancel);
+        app.on_mouse(press(cancel.0, cancel.1));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(r.calls.lock().unwrap().is_empty());
+        app.mode = Mode::ConfirmZfsExport { pool: "tank".into() };
+        let _ = draw_app(&mut app, 80, 24);
+        let ok = find(&app, PopupBtn::Confirm);
+        app.on_mouse(press(ok.0, ok.1));
+        wait_bg(&mut app);
+        assert_eq!(r.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn context_menu_on_sidebar_device_offers_eject() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = zfs_app(&dir, Arc::new(FakeRunner::ok("")));
+        let idx = app.bookmarks.sections.len() + app.bookmarks.custom.len();
+        app.hits.push(Rect::new(30, 10, 15, 1), Target::SidebarItem(idx));
+        app.sidebar_focused = false;
+        app.on_mouse(rclick(31, 10));
+        let (items, _, _) = menu_state(&app);
+        assert_eq!(items, vec![MenuAction::Eject]);
+        app.on_key(key(KeyCode::Enter));
+        assert!(matches!(&app.mode, Mode::ConfirmZfsExport { pool } if pool == "tank"));
+    }
+
+    #[test]
+    fn import_lists_then_picker_navigates_and_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Arc::new(FakeRunner::ok("   pool: tank\n     id: 1\n   pool: backup\n"));
+        let mut app = zfs_app(&dir, r.clone());
+        app.on_key(key(KeyCode::Char('I')));
+        wait_bg(&mut app);
+        assert!(matches!(&app.mode, Mode::ZfsImportPicker { pools, selected: 0 } if pools == &vec!["tank".to_string(), "backup".to_string()]));
+        app.on_key(key(KeyCode::Char('j')));
+        app.on_key(key(KeyCode::Char('j')));
+        assert!(matches!(&app.mode, Mode::ZfsImportPicker { selected: 1, .. }));
+        app.on_key(key(KeyCode::Char('k')));
+        app.on_key(key(KeyCode::Down));
+        app.status = None;
+        app.on_key(key(KeyCode::Enter));
+        assert!(matches!(app.mode, Mode::Normal));
+        wait_bg(&mut app);
+        let calls = r.calls.lock().unwrap().clone();
+        assert_eq!(calls[0], vec!["import".to_string()]);
+        assert_eq!(calls[1], vec!["import".to_string(), "backup".to_string()]);
+        assert_eq!(app.status.as_ref().unwrap().text, "imported pool backup");
+    }
+
+    #[test]
+    fn import_with_nothing_importable_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = zfs_app(&dir, Arc::new(FakeRunner::ok("")));
+        app.on_key(key(KeyCode::Char('I')));
+        wait_bg(&mut app);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.status.as_ref().unwrap().text, "no importable ZFS pools");
+    }
+
+    #[test]
+    fn import_failure_is_an_error_and_picker_escape_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = zfs_app(&dir, Arc::new(FakeRunner::failed(127, "")));
+        app.on_key(key(KeyCode::Char('I')));
+        wait_bg(&mut app);
+        assert!(app.status.as_ref().is_some_and(|s| s.is_error && s.text == "not authorized"));
+        app.mode = Mode::ZfsImportPicker { pools: vec!["tank".into()], selected: 0 };
+        app.on_key(key(KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn import_key_needs_sidebar_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Arc::new(FakeRunner::ok("pool: tank\n"));
+        let mut app = zfs_app(&dir, r.clone());
+        app.sidebar_focused = false;
+        app.on_key(key(KeyCode::Char('I')));
+        assert!(r.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn picker_rows_are_clickable() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Arc::new(FakeRunner::ok(""));
+        let mut app = zfs_app(&dir, r.clone());
+        app.mode = Mode::ZfsImportPicker { pools: vec!["tank".into(), "backup".into()], selected: 0 };
+        let _ = draw_app(&mut app, 80, 24);
+        let pos = (0..80u16)
+            .flat_map(|x| (0..24u16).map(move |y| (x, y)))
+            .find(|&(x, y)| app.hits.at(x, y) == Some(Target::PickerItem(1)))
+            .unwrap();
+        app.on_mouse(press(pos.0, pos.1));
+        wait_bg(&mut app);
+        assert_eq!(r.calls.lock().unwrap()[0], vec!["import".to_string(), "backup".to_string()]);
     }
 }

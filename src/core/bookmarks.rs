@@ -24,6 +24,9 @@ pub struct Bookmark {
     /// Used-space percentage, shown as a suffix for the sidebar's DISKS
     /// section entries; `None` for every other kind of bookmark.
     pub disk_percent: Option<u8>,
+    /// Source dataset (`pool/dataset`) when this device is a mounted ZFS
+    /// filesystem; its pool is what eject exports.
+    pub zfs_dataset: Option<String>,
 }
 
 /// A user-defined bookmark read from config.toml.
@@ -91,7 +94,7 @@ pub fn build(xdg: &XdgDirs, custom: &[CustomBookmark]) -> Bookmarks {
         exists: xdg.home.is_dir(),
         is_recents: false,
         icon: None,
-        disk_percent: None,
+        disk_percent: None, zfs_dataset: None,
     });
 
     // Optional standard XDG directories.
@@ -112,7 +115,7 @@ pub fn build(xdg: &XdgDirs, custom: &[CustomBookmark]) -> Bookmarks {
                 exists,
                 is_recents: false,
                 icon: None,
-                disk_percent: None,
+                disk_percent: None, zfs_dataset: None,
             });
         }
     }
@@ -125,7 +128,7 @@ pub fn build(xdg: &XdgDirs, custom: &[CustomBookmark]) -> Bookmarks {
         exists: true,
         is_recents: true,
         icon: None,
-        disk_percent: None,
+        disk_percent: None, zfs_dataset: None,
     });
 
     // User custom bookmarks.
@@ -139,7 +142,7 @@ pub fn build(xdg: &XdgDirs, custom: &[CustomBookmark]) -> Bookmarks {
                 exists,
                 is_recents: false,
                 icon: None,
-                disk_percent: None,
+                disk_percent: None, zfs_dataset: None,
             }
         })
         .collect();
@@ -157,7 +160,7 @@ mod tests {
     use super::*;
 
     fn bm(name: &str) -> Bookmark {
-        Bookmark { name: name.into(), path: PathBuf::from("/x"), exists: true, is_recents: false, icon: None, disk_percent: None }
+        Bookmark { name: name.into(), path: PathBuf::from("/x"), exists: true, is_recents: false, icon: None, disk_percent: None, zfs_dataset: None }
     }
 
     fn with_custom(names: &[&str]) -> Bookmarks {

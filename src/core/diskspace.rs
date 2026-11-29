@@ -54,6 +54,7 @@ impl DiskInfo {
             is_recents: false,
             icon: Some(self.icon),
             disk_percent: Some(self.used_percent()),
+            zfs_dataset: None,
         }
     }
 }

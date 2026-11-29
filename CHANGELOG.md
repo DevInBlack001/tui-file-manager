@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- ZFS support in the sidebar. Mounted ZFS datasets appear as devices. `E` (or the right-click Eject item) on one asks for confirmation, then runs `zpool export` on its pool in the background and reports when it is safe to unplug. `I` with the sidebar focused lists importable pools and imports the chosen one. Both go through `pkexec` so the desktop authentication prompt appears; `-f` is never used.
+
 ## [0.5.0] - 2026-11-15
 
 ### Added

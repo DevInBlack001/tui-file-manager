@@ -26,6 +26,8 @@ fn mode_label(app: &App) -> &'static str {
         Mode::Trash { .. } => "TRASH",
         Mode::ContextMenu { .. } => "MENU",
         Mode::DropChoice { .. } => "DROP",
+        Mode::ConfirmZfsExport { .. } => "CONFIRM",
+        Mode::ZfsImportPicker { .. } => "ZFS IMPORT",
     }
 }
 

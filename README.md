@@ -80,7 +80,8 @@ Run `fim` from any directory. Press `?` at any time for the full keybinding refe
 | `g` | Goto path (supports `/` for root, `~` for home) |
 | `1`-`9` | Jump to a sidebar bookmark |
 | `b` | Focus the sidebar (`j`/`k` move, `Enter`/`l` select, `Esc`/`h` cancel) - needed past the ninth entry, which `1`-`9` can't address |
-| `E` | Eject/unmount (sidebar focused on a device) |
+| `E` | Eject/unmount (sidebar focused on a device). A ZFS device asks for confirmation, then exports its pool |
+| `I` | Import a ZFS pool (sidebar focused): lists importable pools, then imports the one you pick |
 | `.` | Toggle hidden files |
 | `s` / `S` | Cycle sort key / reverse sort |
 | `Tab` | Cycle layout (sidebar left/right/top, hidden sidebar, hidden preview) |

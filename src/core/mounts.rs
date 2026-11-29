@@ -61,6 +61,14 @@ pub fn all_real_mounts() -> Vec<RealMount> {
     mounts
 }
 
+/// ZFS pools mount at `/<pool>` by default, outside the conventional
+/// removable roots, so any ZFS mount counts as a device except the ones that
+/// hold the running system (exporting those would fail or hurt).
+fn is_exportable_zfs_mount(mountpoint: &str) -> bool {
+    const SYSTEM: &[&str] = &["/boot", "/usr", "/var", "/etc", "/nix", "/opt", "/srv", "/home"];
+    mountpoint != "/" && !SYSTEM.iter().any(|s| mountpoint == *s || mountpoint.starts_with(&format!("{s}/")))
+}
+
 pub(crate) fn is_network_fstype(fstype: &str) -> bool {
     matches!(fstype, "nfs" | "nfs4" | "cifs" | "smbfs" | "smb3")
         || fstype.starts_with("fuse.sshfs")
@@ -201,7 +209,7 @@ fn gvfs_children_at(gvfs_dir: &std::path::Path) -> Vec<Bookmark> {
                 path,
                 is_recents: false,
                 icon: Some(icon),
-                disk_percent: None,
+                disk_percent: None, zfs_dataset: None,
             })
         })
         .collect()
@@ -383,7 +391,7 @@ fn parse_mounts(content: &str) -> Vec<Bookmark> {
     let mut devices: Vec<Bookmark> = Vec::new();
     for line in content.lines() {
         let mut fields = line.split_whitespace();
-        let Some(_device) = fields.next() else { continue };
+        let Some(device) = fields.next() else { continue };
         let Some(raw_mountpoint) = fields.next() else { continue };
         let Some(fstype) = fields.next() else { continue };
 
@@ -391,7 +399,8 @@ fn parse_mounts(content: &str) -> Vec<Bookmark> {
             continue;
         }
         let mountpoint = unescape_octal(raw_mountpoint);
-        if !(is_network_fstype(fstype) || is_conventional_mount_root(&mountpoint)) {
+        let zfs = fstype == "zfs" && is_exportable_zfs_mount(&mountpoint);
+        if !(zfs || is_network_fstype(fstype) || is_conventional_mount_root(&mountpoint)) {
             continue;
         }
 
@@ -405,6 +414,7 @@ fn parse_mounts(content: &str) -> Vec<Bookmark> {
             is_recents: false,
             icon: Some(icon),
             disk_percent: None,
+            zfs_dataset: (fstype == "zfs").then(|| unescape_octal(device)),
         });
     }
 
@@ -511,6 +521,31 @@ overlay /var/lib/docker/overlay2/abc/merged overlay rw 0 0
         let devices = parse_mounts(content);
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].path, PathBuf::from("/run/media/user/My Drive"));
+    }
+
+    #[test]
+    fn zfs_mount_is_a_device_carrying_its_dataset() {
+        let content = "tank/media /tank/media zfs rw,xattr 0 0\n";
+        let devices = parse_mounts(content);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].zfs_dataset.as_deref(), Some("tank/media"));
+        assert_eq!(devices[0].path, PathBuf::from("/tank/media"));
+    }
+
+    #[test]
+    fn zfs_system_datasets_are_excluded() {
+        let content = "\
+rpool/ROOT/arch / zfs rw 0 0
+rpool/home /home zfs rw 0 0
+rpool/var /var/log zfs rw 0 0
+";
+        assert!(parse_mounts(content).is_empty());
+    }
+
+    #[test]
+    fn non_zfs_devices_have_no_dataset() {
+        let devices = parse_mounts("/dev/sdb1 /run/media/user/USB vfat rw 0 0\n");
+        assert_eq!(devices[0].zfs_dataset, None);
     }
 
     #[test]

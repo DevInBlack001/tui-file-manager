@@ -17,6 +17,7 @@ passing, in about a tenth of a second.
 |------|-------|
 | `src/app.rs` (`input_tests`) | The single line `Input` editor: mid-line edits with arrow keys, multibyte characters and bounds. |
 | `src/core/mounts.rs` | `/proc/self/mounts` filtering (system mounts excluded, USB under `/run/media` included, CIFS and network filesystems included, duplicates removed, octal escaped spaces decoded), the gvfs directory scan, and parsing `gio mount -li` output to find unmounted MTP volumes. |
+| `src/core/zfs.rs` | Pool name validation (leading dash, spaces, shell characters, length), pool from dataset, `zpool import` output parsing (format from zpool-import(8)), bounded error lines, and that export never passes `-f` and invalid names never reach the runner. The app tests in `src/app.rs` drive routing, the confirm and picker flows and background results through a fake runner. Real `zpool` and `pkexec` are never run in tests. |
 | `src/core/diskspace.rs` | `statvfs` on `/`, byte formatting tiers, used fraction at zero total. |
 | `src/fs/ops.rs` | Compression to every supported format, refusal to overwrite, unknown extensions and foreign paths, and that `spawn_detached` starts a child in its own session. |
 | `src/fs/trash.rs` | Newest first listing with decoded paths, relative path and missing trash rejection, restore, and restore refusing to overwrite. |

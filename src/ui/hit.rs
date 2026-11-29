@@ -26,6 +26,7 @@ pub enum PopupBtn {
     Copy,
     Move,
     Cancel,
+    Confirm,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,6 +44,8 @@ pub enum Target {
     Divider(Divider),
     MenuItem(usize),
     PopupButton(PopupBtn),
+    /// A row of the ZFS import picker.
+    PickerItem(usize),
     Scrollbar(ScrollTarget),
     TrashZone,
     ListBlank,

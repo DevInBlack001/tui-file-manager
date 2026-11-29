@@ -8,6 +8,7 @@ pub mod listing;
 pub mod mounts;
 pub mod recents;
 pub mod transfer;
+pub mod zfs;
 
 pub use clipboard::{Clipboard, ClipMode};
 pub use entry::Entry;

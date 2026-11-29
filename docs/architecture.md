@@ -95,6 +95,9 @@ into ratatui spans and drops every other escape sequence whole.
 - `mounts.rs`: removable, network and phone mounts from `/proc/self/mounts`
   and the gvfs directory, plus `gio mount -li` driven MTP auto mount and
   eject.
+- `zfs.rs`: ZFS pool export and import through `pkexec <zpool>`, behind the
+  `ZfsRunner` trait so tests use a fake. Validates pool names and parses
+  `zpool import` output.
 - `diskspace.rs`: `statvfs` totals for the sidebar and the disks panel.
 - `bookmarks.rs`: sidebar sections from XDG dirs and config.
 - `recents.rs`: recent paths persisted as JSON under the XDG state dir

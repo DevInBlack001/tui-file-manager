@@ -38,7 +38,8 @@ const HELP_SECTIONS: &[HelpSection] = &[
             ("g", "goto path (/ and ~ work)"),
             ("1-9", "jump to sidebar bookmark"),
             ("b", "focus sidebar (j/k move, Enter/l select, Esc/h cancel)"),
-            ("E", "eject/unmount (sidebar focused on a device)"),
+            ("E", "eject device (ZFS: export)"),
+            ("I", "import ZFS pool (sidebar)"),
             ("/", "search / filter"),
         ],
     },
@@ -146,6 +147,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     if matches!(app.mode, Mode::DropChoice { .. }) {
         menu::render_drop_choice(frame, area, app, &mut hits);
+    }
+    if matches!(app.mode, Mode::ConfirmZfsExport { .. }) {
+        menu::render_zfs_confirm(frame, area, app, &mut hits);
+    }
+    if matches!(app.mode, Mode::ZfsImportPicker { .. }) {
+        menu::render_zfs_picker(frame, area, app, &mut hits);
     }
     menu::render_ghost(frame, area, app);
     app.hits = hits;

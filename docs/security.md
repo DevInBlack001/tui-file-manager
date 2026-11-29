@@ -48,6 +48,16 @@ with `sudo` resolved through `resolve_bin`.
   thread.
 - **Timeouts.** `ftctl enqueue` is killed after 10 s (`run_with_timeout`).
   `chafa` has a 10 s limit and `ffmpegthumbnailer` a 15 s limit.
+- **Privileged ZFS commands.** `core/zfs.rs` runs `pkexec <abs zpool> export
+  <pool>`, `... import` and `... import <pool>` from a background thread.
+  Both binaries come from `resolve_bin`; a missing one produces a status
+  message. The only user-influenced argument is a pool name, validated against
+  `^[A-Za-z0-9][A-Za-z0-9_.:-]*$` (255 chars max, so it cannot start with a
+  dash) before any spawn. `-f` is never passed. stdin is null, stdout and
+  stderr are each capped at 64 KiB (the rest is drained), at most 64 importable
+  pools are listed, and error text is reduced to one clipped line without
+  control characters. Authentication stays with the polkit agent; fim never
+  sees a password. Every export needs a confirmation popup.
 - **Resource contention.** Job polling reads the daemon socket directly rather
   than spawning `ftctl list`, so polling never starts the daemon or contends
   with it.
