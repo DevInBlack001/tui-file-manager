@@ -183,7 +183,10 @@ DEST="${INSTALL_DIR}/${NAME}"
 if [[ -f "${DEST}" ]]; then
     info "Replacing existing ${NAME} at ${DEST}"
 fi
-cp "${BINARY}" "${DEST}"
+# Copy next to the target and rename over it: a running fim keeps its old
+# inode, so updating works while fim is open ("Text file busy" otherwise).
+cp "${BINARY}" "${DEST}.new.$$"
+mv -f "${DEST}.new.$$" "${DEST}"
 ok "Installed: ${DEST}"
 
 # ---------------------------------------------------------------------------
