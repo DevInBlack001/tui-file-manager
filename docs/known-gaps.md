@@ -17,6 +17,10 @@ reached by keyboard (`1` to `9`). Carried over from status.md.
 
 Dragging a custom bookmark in the sidebar reorders it in memory only; custom bookmarks come from `config.toml` and fim never writes that file, so the order resets on restart.
 
+## Pane Resizing Is Session-Only
+
+Dragging a pane divider changes `sidebar_width_pct` or `preview_width_pct` in memory only (clamped to 10-60 and 15-70). fim never writes `config.toml`, so the sizes reset on restart. In Top layout the sidebar divider is the horizontal seam and sets the sidebar height share. The rubber band selects by screen rows, so scrolling the list during a band does not re-anchor it.
+
 ## No Byte Progress for rsync Copies
 
 fim's job panel shows no percentage for copies the daemon runs with rsync. The

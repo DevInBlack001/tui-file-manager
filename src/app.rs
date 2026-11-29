@@ -24,7 +24,7 @@ use crate::fs::xdg::XdgDirs;
 use crate::preview::{PreviewContent, Previewer};
 use crate::theme::Theme;
 use crate::mouse::{self, ClickTracker, DragState, DropDest};
-use crate::ui::hit::{HitMap, PopupBtn, Target, ToolbarBtn};
+use crate::ui::hit::{Divider, HitMap, PopupBtn, Target, ToolbarBtn};
 
 // ---------------------------------------------------------------------------
 // Action - things app.rs cannot do itself because it does not own the
@@ -305,6 +305,15 @@ pub struct App {
     pub drag: DragState,
     /// Custom bookmark pressed (origin, index into `bookmarks.custom`).
     bm_press: Option<((u16, u16), usize)>,
+    /// Left press on blank list space: (origin, ctrl held). Becomes a band
+    /// once the pointer moves past the drag threshold.
+    band_press: Option<((u16, u16), bool)>,
+    /// Selection before the band started (restored on cancel).
+    band_restore: HashSet<PathBuf>,
+    /// Selection the band adds to (the old one with Ctrl, empty otherwise).
+    band_base: HashSet<PathBuf>,
+    /// Percent of the divider being dragged when the drag began.
+    resize_start: u8,
     last_drag_draw: Instant,
     drag_deferred: bool,
     /// Entry path of the pending first click; a double click must land on
@@ -425,6 +434,10 @@ impl App {
             clicks: ClickTracker::default(),
             drag: DragState::Idle,
             bm_press: None,
+            band_press: None,
+            band_restore: HashSet::new(),
+            band_base: HashSet::new(),
+            resize_start: 0,
             last_drag_draw: Instant::now(),
             drag_deferred: false,
             click_path: None,
@@ -769,6 +782,9 @@ impl App {
         // Any release ends the gesture before anything else happens.
         let released = if matches!(ev.kind, MouseEventKind::Up(_)) { std::mem::take(&mut self.drag) } else { DragState::Idle };
         self.bm_press = if matches!(ev.kind, MouseEventKind::Up(_)) { None } else { self.bm_press };
+        if matches!(ev.kind, MouseEventKind::Up(_)) {
+            self.band_press = None;
+        }
         if released.is_active() {
             self.finish_drag(released, ev);
             return Action::None;
@@ -812,18 +828,10 @@ impl App {
             match ev.kind {
                 // SGR Moved means no button is held: the release was lost.
                 MouseEventKind::Moved => {
-                    self.drag = DragState::Idle;
-                    self.hover = None;
-                    self.drag_deferred = false;
-                    self.mark_dirty();
+                    self.cancel_gesture();
                     return Action::None;
                 }
-                MouseEventKind::Down(_) => {
-                    self.drag = DragState::Idle;
-                    self.hover = None;
-                    self.drag_deferred = false;
-                    self.mark_dirty();
-                }
+                MouseEventKind::Down(_) => self.cancel_gesture(),
                 MouseEventKind::Drag(_) => {
                     self.drag_update(target, prev_pos);
                     return Action::None;
@@ -836,7 +844,12 @@ impl App {
             self.mark_dirty();
         }
         match ev.kind {
-            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Moved => self.maybe_start_drag(),
+            MouseEventKind::Moved => {
+                // No button is down, so a pending band press lost its release.
+                self.band_press = None;
+                self.maybe_start_drag();
+            }
+            MouseEventKind::Drag(MouseButton::Left) => self.maybe_start_drag(),
             MouseEventKind::Down(MouseButton::Left) => {
                 let before = (self.cwd.clone(), self.viewing_recents);
                 self.click(target, ev);
@@ -882,9 +895,21 @@ impl App {
         match &self.mode {
             Mode::ContextMenu { items, at, .. } => Some(crate::ui::menu::popup_rect(items, *at, self.screen)),
             Mode::DropChoice { .. } => Some(crate::ui::menu::drop_popup_rect(self.screen)),
+            Mode::Normal if matches!(self.drag, DragState::Resize { .. }) => Some(self.screen),
+            Mode::Normal if matches!(self.drag, DragState::Band { .. }) => self.band_rect(),
             Mode::Normal => self.ghost_label().map(|l| crate::ui::menu::ghost_rect(&l, self.mouse_pos, self.screen)),
             _ => None,
         }
+    }
+
+    /// Screen rectangle of the active rubber band, clipped to the screen.
+    pub fn band_rect(&self) -> Option<Rect> {
+        let DragState::Band { anchor } = self.drag else { return None };
+        let now = self.mouse_pos;
+        let (x0, x1) = (anchor.0.min(now.0), anchor.0.max(now.0));
+        let (y0, y1) = (anchor.1.min(now.1), anchor.1.max(now.1));
+        let r = Rect::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+        Some(r.intersection(self.screen)).filter(|r| r.width > 0 && r.height > 0)
     }
 
     /// True while an overlay covers part of the preview pane. Terminal
@@ -921,10 +946,26 @@ impl App {
     fn arm_drag(&mut self, target: Option<Target>, ev: MouseEvent) {
         self.drag = DragState::Idle;
         self.bm_press = None;
+        self.band_press = None;
+        let origin = (ev.column, ev.row);
+        match target {
+            Some(Target::Divider(which)) => {
+                let cfg = &self.config.ui;
+                self.resize_start = if which == Divider::Sidebar { cfg.sidebar_width_pct } else { cfg.preview_width_pct };
+                self.drag = DragState::Resize { which };
+                self.hover = None;
+                self.mark_dirty();
+                return;
+            }
+            Some(Target::ListBlank) if !ev.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.band_press = Some((origin, ev.modifiers.contains(KeyModifiers::CONTROL)));
+                return;
+            }
+            _ => {}
+        }
         if ev.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SHIFT) {
             return;
         }
-        let origin = (ev.column, ev.row);
         match target {
             Some(Target::Row(row)) if row < self.visible_entries().len() => self.drag = DragState::Pressed { origin, row },
             Some(Target::SidebarItem(i)) => {
@@ -940,6 +981,18 @@ impl App {
     /// Turn a press into a drag once the pointer has moved far enough.
     fn maybe_start_drag(&mut self) {
         let now = self.mouse_pos;
+        if let Some((origin, ctrl)) = self.band_press {
+            if mouse::drag_threshold_passed(origin, now) {
+                self.band_press = None;
+                self.band_restore = self.selected.clone();
+                self.band_base = if ctrl { self.selected.clone() } else { HashSet::new() };
+                self.drag = DragState::Band { anchor: origin };
+                self.hover = None;
+                self.apply_band();
+                self.mark_dirty();
+            }
+            return;
+        }
         if let Some((origin, from)) = self.bm_press {
             if mouse::drag_threshold_passed(origin, now) && from < self.bookmarks.custom.len() {
                 self.bm_press = None;
@@ -1048,6 +1101,26 @@ impl App {
                     }
                 }
             }
+            DragState::Band { .. } => {
+                if prev_pos != self.mouse_pos {
+                    self.apply_band();
+                    self.request_drag_redraw();
+                }
+                return;
+            }
+            DragState::Resize { which } => {
+                let which = *which;
+                let ui = &self.config.ui;
+                let pct = crate::ui::layout::divider_pct(self.screen, ui.sidebar_width_pct, ui.preview_width_pct, ui.layout_mode, ui.toolbar, which, self.mouse_pos.0, self.mouse_pos.1);
+                if let Some(p) = pct {
+                    let slot = if which == Divider::Sidebar { &mut self.config.ui.sidebar_width_pct } else { &mut self.config.ui.preview_width_pct };
+                    if *slot != p {
+                        *slot = p;
+                        self.request_drag_redraw();
+                    }
+                }
+                return;
+            }
             _ => return,
         }
         match &mut self.drag {
@@ -1060,6 +1133,45 @@ impl App {
         if changed {
             self.request_drag_redraw();
         }
+    }
+
+    /// Selection for the current band: the base plus the visible rows the
+    /// band spans. Works from the drawn row regions only.
+    fn apply_band(&mut self) {
+        let DragState::Band { anchor } = self.drag else { return };
+        let now = self.mouse_pos;
+        let (x0, x1) = (anchor.0.min(now.0), anchor.0.max(now.0));
+        let rows: Vec<(Rect, usize)> = self.hits.rows().into_iter().filter(|(r, _)| r.x <= x1 && r.x.saturating_add(r.width) > x0).collect();
+        let idx = mouse::band_rows(anchor.1, now.1, &rows);
+        let mut sel = self.band_base.clone();
+        {
+            let entries = self.visible_entries();
+            sel.extend(idx.into_iter().filter_map(|i| entries.get(i).map(|e| e.path.clone())));
+        }
+        if sel != self.selected {
+            self.selected = sel;
+            self.mark_dirty();
+        }
+    }
+
+    /// Abort a band or resize (Esc, lost release, a second press), putting
+    /// back the selection or percentage it started from. Other drags just
+    /// end.
+    fn cancel_gesture(&mut self) {
+        match std::mem::take(&mut self.drag) {
+            DragState::Band { .. } => self.selected = std::mem::take(&mut self.band_restore),
+            DragState::Resize { which } => {
+                if which == Divider::Sidebar {
+                    self.config.ui.sidebar_width_pct = self.resize_start;
+                } else {
+                    self.config.ui.preview_width_pct = self.resize_start;
+                }
+            }
+            _ => {}
+        }
+        self.hover = None;
+        self.drag_deferred = false;
+        self.mark_dirty();
     }
 
     /// Drag redraws run at most about 60 times a second; a skipped one is
@@ -2206,10 +2318,7 @@ impl App {
 
         if self.drag.is_active() {
             if key.code == KeyCode::Esc {
-                self.drag = DragState::Idle;
-                self.hover = None;
-                self.drag_deferred = false;
-                self.mark_dirty();
+                self.cancel_gesture();
             }
             return Action::None;
         }
@@ -2217,6 +2326,7 @@ impl App {
             self.drag = DragState::Idle;
         }
         self.bm_press = None;
+        self.band_press = None;
 
         let mode = std::mem::replace(&mut self.mode, Mode::Normal);
         match mode {
@@ -2635,7 +2745,7 @@ mod deadline_tests {
 #[cfg(test)]
 mod mouse_tests {
     use super::*;
-    use crate::ui::hit::{ScrollTarget, ToolbarBtn};
+    use crate::ui::hit::{Divider, ScrollTarget, ToolbarBtn};
     use crossterm::event::{MouseButton, MouseEventKind};
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -3804,5 +3914,167 @@ mod mouse_tests {
         app.on_paste(dir.path().join("b.txt").to_string_lossy().into_owned());
         assert!(matches!(app.mode, Mode::Normal));
         assert!(app.drag.is_active());
+    }
+
+    // ----- rubber band and dividers -----
+
+    fn band_app(dir: &tempfile::TempDir) -> App {
+        let mut app = dnd_app(dir);
+        // Blank space below the four rows (y 0..3), pushed under them.
+        let mut hits = HitMap::default();
+        hits.push(Rect::new(0, 0, 20, 20), Target::ListBlank);
+        for i in 0..app.visible_entries().len() {
+            hits.push(Rect::new(0, i as u16, 20, 1), Target::Row(i));
+        }
+        app.hits = hits;
+        app
+    }
+
+    fn sel_names(app: &App) -> Vec<String> {
+        let mut v: Vec<String> = app.selected.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    fn ctrl_press(col: u16, row: u16) -> MouseEvent {
+        ev(MouseEventKind::Down(MouseButton::Left), col, row, KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn blank_press_release_without_movement_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = band_app(&dir);
+        app.selected.insert(dir.path().join("a.txt"));
+        let cursor = app.cursor;
+        app.on_mouse(press(5, 10));
+        assert!(matches!(app.drag, DragState::Idle));
+        app.on_mouse(drag_ev(5, 9));
+        assert!(matches!(app.drag, DragState::Idle), "one cell is below the threshold");
+        app.on_mouse(up(5, 9));
+        assert_eq!(sel_names(&app), vec!["a.txt"]);
+        assert_eq!(app.cursor, cursor);
+    }
+
+    #[test]
+    fn plain_band_replaces_selection_with_intersecting_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = band_app(&dir);
+        app.selected.insert(dir.path().join("a.txt"));
+        app.on_mouse(press(5, 10));
+        app.on_mouse(drag_ev(5, 2));
+        assert!(matches!(app.drag, DragState::Band { .. }));
+        assert_eq!(sel_names(&app), vec!["b.txt", "c.txt"]);
+        app.on_mouse(up(5, 2));
+        assert!(matches!(app.drag, DragState::Idle));
+        assert_eq!(sel_names(&app), vec!["b.txt", "c.txt"]);
+    }
+
+    #[test]
+    fn ctrl_band_adds_to_existing_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = band_app(&dir);
+        app.selected.insert(dir.path().join("a.txt"));
+        app.on_mouse(ctrl_press(5, 10));
+        app.on_mouse(drag_ev(5, 3));
+        assert_eq!(sel_names(&app), vec!["a.txt", "c.txt"]);
+    }
+
+    #[test]
+    fn band_in_empty_dir_selects_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = band_app(&dir);
+        app.hits.clear();
+        app.hits.push(Rect::new(0, 0, 20, 20), Target::ListBlank);
+        app.on_mouse(press(5, 10));
+        app.on_mouse(drag_ev(5, 2));
+        assert!(matches!(app.drag, DragState::Band { .. }));
+        assert!(app.selected.is_empty());
+    }
+
+    #[test]
+    fn esc_cancels_band_and_restores_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = band_app(&dir);
+        app.selected.insert(dir.path().join("a.txt"));
+        app.on_mouse(press(5, 10));
+        app.on_mouse(drag_ev(5, 2));
+        app.on_key(key(KeyCode::Esc));
+        assert!(matches!(app.drag, DragState::Idle));
+        assert_eq!(sel_names(&app), vec!["a.txt"]);
+    }
+
+    #[test]
+    fn lost_release_cancels_band() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = band_app(&dir);
+        app.on_mouse(press(5, 10));
+        app.on_mouse(drag_ev(5, 2));
+        assert!(!app.selected.is_empty());
+        app.on_mouse(ev(MouseEventKind::Moved, 5, 3, KeyModifiers::NONE));
+        assert!(matches!(app.drag, DragState::Idle));
+        assert!(app.selected.is_empty());
+    }
+
+    fn resize_app(dir: &tempfile::TempDir) -> App {
+        let mut app = dnd_app(dir);
+        app.hits.push(Rect::new(18, 0, 1, 24), Target::Divider(Divider::Sidebar));
+        app.config.ui.layout_mode = crate::config::LayoutMode::Left;
+        app
+    }
+
+    #[test]
+    fn divider_drag_updates_percent_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = resize_app(&dir);
+        app.on_mouse(press(18, 5));
+        assert!(matches!(app.drag, DragState::Resize { which: Divider::Sidebar }));
+        app.on_mouse(drag_ev(30, 5));
+        assert_eq!(app.config.ui.sidebar_width_pct, 38);
+        app.on_mouse(drag_ev(0, 5));
+        assert_eq!(app.config.ui.sidebar_width_pct, 10);
+        app.on_mouse(drag_ev(79, 5));
+        assert_eq!(app.config.ui.sidebar_width_pct, 60);
+        app.on_mouse(up(79, 5));
+        assert!(matches!(app.drag, DragState::Idle));
+        assert_eq!(app.config.ui.sidebar_width_pct, 60);
+    }
+
+    #[test]
+    fn esc_and_lost_release_restore_resize_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = resize_app(&dir);
+        app.on_mouse(press(18, 5));
+        app.on_mouse(drag_ev(40, 5));
+        assert_ne!(app.config.ui.sidebar_width_pct, 18);
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.config.ui.sidebar_width_pct, 18);
+        assert!(matches!(app.drag, DragState::Idle));
+        app.on_mouse(press(18, 5));
+        app.on_mouse(drag_ev(40, 5));
+        app.on_mouse(ev(MouseEventKind::Moved, 41, 5, KeyModifiers::NONE));
+        assert_eq!(app.config.ui.sidebar_width_pct, 18);
+        assert!(matches!(app.drag, DragState::Idle));
+    }
+
+    #[test]
+    fn paste_is_ignored_during_band_and_resize() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = resize_app(&dir);
+        app.drag = DragState::Resize { which: Divider::Sidebar };
+        app.on_paste(dir.path().join("a.txt").display().to_string());
+        assert!(matches!(app.mode, Mode::Normal));
+        app.drag = DragState::Band { anchor: (1, 1) };
+        app.on_paste(dir.path().join("a.txt").display().to_string());
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn resizing_hides_the_image_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = resize_app(&dir);
+        app.preview_area = Rect::new(40, 0, 40, 20);
+        assert!(!app.overlay_over_preview());
+        app.drag = DragState::Resize { which: Divider::Sidebar };
+        assert!(app.overlay_over_preview());
     }
 }

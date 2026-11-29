@@ -3,6 +3,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 
 use crate::config::LayoutMode;
+use crate::ui::hit::Divider;
 
 pub struct Panes {
     pub toolbar: Rect,
@@ -126,9 +127,138 @@ pub fn compute(
     Panes { toolbar, crumbs, sidebar, filelist, preview: preview_top, stats, status }
 }
 
+/// Sidebar share limits for a drag, in percent.
+pub const SIDEBAR_PCT_RANGE: (u8, u8) = (10, 60);
+/// Preview share limits for a drag, in percent.
+pub const PREVIEW_PCT_RANGE: (u8, u8) = (15, 70);
+
+/// Grab strips on the shared pane borders: the left (or top, for the
+/// horizontal sidebar of `Top`) border of the pane that starts at the seam.
+/// Scrollbars ride on the right border of a pane, so no strip covers one.
+pub fn divider_strips(area: Rect, panes: &Panes, mode: LayoutMode) -> Vec<(Divider, Rect)> {
+    let mut out = Vec::new();
+    let fl = panes.filelist;
+    if mode != LayoutMode::NoSidebar && panes.sidebar.width > 0 && panes.sidebar.height > 0 && fl.width > 0 && fl.height > 0 {
+        let strip = match mode {
+            LayoutMode::Right => Rect::new(panes.sidebar.x, panes.sidebar.y, 1, panes.sidebar.height),
+            LayoutMode::Top => Rect::new(area.x, fl.y, area.width, 1),
+            _ => Rect::new(fl.x, fl.y, 1, fl.height),
+        };
+        out.push((Divider::Sidebar, strip.intersection(area)));
+    }
+    if mode != LayoutMode::NoPreview && panes.preview.width > 0 && panes.preview.height > 0 && fl.height > 0 {
+        let strip = Rect::new(panes.preview.x, panes.preview.y, 1, fl.height);
+        out.push((Divider::Preview, strip.intersection(area)));
+    }
+    out.retain(|(_, r)| r.width > 0 && r.height > 0);
+    out
+}
+
+fn pct_of(part: u16, total: u16) -> u32 {
+    (part as u32 * 100).div_ceil(total.max(1) as u32)
+}
+
+/// Percent for `which` when the pointer is at (`col`, `row`), clamped to the
+/// divider's range. `None` when the layout mode has no such divider.
+#[allow(clippy::too_many_arguments)]
+pub fn divider_pct(area: Rect, sidebar_pct: u8, preview_pct: u8, mode: LayoutMode, toolbar: bool, which: Divider, col: u16, row: u16) -> Option<u8> {
+    if area.width == 0 || area.height == 0 {
+        return None;
+    }
+    let p = compute(area, sidebar_pct, preview_pct, mode, toolbar);
+    let total = area.width;
+    let from_left = col.saturating_sub(area.x).min(total);
+    let (raw, (lo, hi)) = match which {
+        Divider::Sidebar => {
+            let raw = match mode {
+                LayoutMode::NoSidebar => return None,
+                LayoutMode::Right => pct_of(total - from_left, total),
+                LayoutMode::Top => {
+                    let body_h = p.sidebar.height + p.filelist.height;
+                    if body_h == 0 {
+                        return None;
+                    }
+                    pct_of(row.saturating_sub(p.sidebar.y).min(body_h), body_h)
+                }
+                _ => pct_of(from_left, total),
+            };
+            (raw, SIDEBAR_PCT_RANGE)
+        }
+        Divider::Preview => {
+            let raw = match mode {
+                LayoutMode::NoPreview => return None,
+                LayoutMode::Right => pct_of(total.saturating_sub(p.sidebar.width).saturating_sub(from_left), total),
+                _ => pct_of(total - from_left, total),
+            };
+            (raw, PREVIEW_PCT_RANGE)
+        }
+    };
+    Some(raw.clamp(lo as u32, hi as u32) as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MODES: [LayoutMode; 6] = [LayoutMode::Left, LayoutMode::Right, LayoutMode::Top, LayoutMode::NoSidebar, LayoutMode::NoPreview, LayoutMode::Disks];
+
+    #[test]
+    fn divider_drag_clamps_percentages() {
+        let area = Rect::new(0, 0, 100, 30);
+        let m = LayoutMode::Left;
+        assert_eq!(divider_pct(area, 18, 36, m, true, Divider::Sidebar, 0, 5), Some(10));
+        assert_eq!(divider_pct(area, 18, 36, m, true, Divider::Sidebar, 99, 5), Some(60));
+        assert_eq!(divider_pct(area, 18, 36, m, true, Divider::Sidebar, 30, 5), Some(30));
+        assert_eq!(divider_pct(area, 18, 36, m, true, Divider::Preview, 0, 5), Some(70));
+        assert_eq!(divider_pct(area, 18, 36, m, true, Divider::Preview, 99, 5), Some(15));
+        assert_eq!(divider_pct(area, 18, 36, m, true, Divider::Preview, 60, 5), Some(40));
+        // Right mode mirrors the sidebar.
+        assert_eq!(divider_pct(area, 18, 36, LayoutMode::Right, true, Divider::Sidebar, 75, 5), Some(25));
+        // No divider where there is no pane.
+        assert_eq!(divider_pct(area, 18, 36, LayoutMode::NoSidebar, true, Divider::Sidebar, 30, 5), None);
+        assert_eq!(divider_pct(area, 18, 36, LayoutMode::NoPreview, true, Divider::Preview, 30, 5), None);
+        // Top: the sidebar is a band of rows.
+        let p = divider_pct(area, 18, 36, LayoutMode::Top, true, Divider::Sidebar, 5, 12).unwrap();
+        assert!((10..=60).contains(&p));
+    }
+
+    #[test]
+    fn divider_drag_to_zero_width_never_panics() {
+        for mode in MODES {
+            for pct in [0u8, 10, 90, 255] {
+                for (w, h) in [(40u16, 30u16), (0, 0), (1, 1), (40, 5)] {
+                    let area = Rect::new(0, 0, w, h);
+                    let p = compute(area, pct, pct, mode, true);
+                    for r in [p.sidebar, p.filelist, p.preview, p.stats] {
+                        assert!(r.right() <= w && r.bottom() <= h, "{mode:?} {pct} {r:?}");
+                    }
+                    for (_, r) in divider_strips(area, &p, mode) {
+                        assert!(r.right() <= w && r.bottom() <= h, "strip {mode:?} {r:?}");
+                    }
+                    for which in [Divider::Sidebar, Divider::Preview] {
+                        for (c, r) in [(0, 0), (w, h), (u16::MAX, u16::MAX)] {
+                            if let Some(v) = divider_pct(area, pct, pct, mode, true, which, c, r) {
+                                let (lo, hi) = if which == Divider::Sidebar { SIDEBAR_PCT_RANGE } else { PREVIEW_PCT_RANGE };
+                                assert!((lo..=hi).contains(&v));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dividers_exist_in_every_mode_with_both_panes() {
+        let area = Rect::new(0, 0, 100, 30);
+        for mode in MODES {
+            let p = compute(area, 18, 36, mode, true);
+            let strips = divider_strips(area, &p, mode);
+            let has = |d| strips.iter().any(|(k, _)| *k == d);
+            assert_eq!(has(Divider::Sidebar), mode != LayoutMode::NoSidebar, "{mode:?}");
+            assert_eq!(has(Divider::Preview), mode != LayoutMode::NoPreview, "{mode:?}");
+        }
+    }
 
     fn overlap(a: Rect, b: Rect) -> bool {
         a.width > 0 && b.width > 0 && a.height > 0 && b.height > 0 && a.intersects(b)

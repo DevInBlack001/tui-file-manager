@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::ui::hit::Target;
+use ratatui::layout::Rect;
+
+use crate::ui::hit::{Divider, Target};
 
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(350);
 
@@ -35,12 +37,16 @@ pub enum DragState {
     /// Dragging custom bookmark `from` (index into `bookmarks.custom`);
     /// `hover` is the custom index under the pointer.
     Bookmark { from: usize, hover: Option<usize> },
+    /// Rubber-band selection started on blank list space at `anchor`.
+    Band { anchor: (u16, u16) },
+    /// Dragging a pane divider.
+    Resize { which: Divider },
 }
 
 impl DragState {
     /// True while something is being carried (the ghost is drawn).
     pub fn is_active(&self) -> bool {
-        matches!(self, DragState::Dragging { .. } | DragState::Bookmark { .. })
+        matches!(self, DragState::Dragging { .. } | DragState::Bookmark { .. } | DragState::Band { .. } | DragState::Resize { .. })
     }
 }
 
@@ -54,6 +60,17 @@ pub enum DropDest {
 /// Chebyshev distance of 2 or more cells from the press point.
 pub fn drag_threshold_passed(origin: (u16, u16), now: (u16, u16)) -> bool {
     origin.0.abs_diff(now.0).max(origin.1.abs_diff(now.1)) >= 2
+}
+
+/// Indices of the rows whose rectangle touches the band spanning screen rows
+/// `anchor_row` and `now_row` (either order). `rows` holds only the rows on
+/// screen, so the cost follows the window and never the directory size.
+pub fn band_rows(anchor_row: u16, now_row: u16, rows: &[(Rect, usize)]) -> Vec<usize> {
+    let (lo, hi) = (anchor_row.min(now_row), anchor_row.max(now_row));
+    rows.iter()
+        .filter(|(r, _)| r.height > 0 && r.y <= hi && r.y.saturating_add(r.height) > lo)
+        .map(|(_, i)| *i)
+        .collect()
 }
 
 /// Longest ghost label, in characters.
@@ -212,6 +229,27 @@ mod tests {
         assert!(!c.click(5, 5, t));
         assert!(c.click(5, 5, t + Duration::from_millis(100)));
         assert!(!c.click(5, 5, t + Duration::from_millis(200)));
+    }
+
+    fn rows10() -> Vec<(Rect, usize)> {
+        (0..10).map(|i| (Rect::new(0, 2 + i as u16, 20, 1), 100 + i)).collect()
+    }
+
+    #[test]
+    fn band_selects_intersecting_rows() {
+        let rows = rows10();
+        assert_eq!(band_rows(3, 5, &rows), vec![101, 102, 103]);
+        // Either direction gives the same rows.
+        assert_eq!(band_rows(5, 3, &rows), vec![101, 102, 103]);
+        // A band reaching past the window selects only what is visible.
+        assert_eq!(band_rows(0, 200, &rows).len(), 10);
+        assert_eq!(band_rows(11, 11, &rows), vec![109]);
+    }
+
+    #[test]
+    fn band_in_empty_dir_selects_nothing() {
+        assert!(band_rows(0, 30, &[]).is_empty());
+        assert!(band_rows(0, 1, &rows10()).is_empty());
     }
 
     #[test]

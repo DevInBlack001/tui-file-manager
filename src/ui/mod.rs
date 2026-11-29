@@ -122,6 +122,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
     }
     statusbar::render(frame, panes.status, app, &mut hits);
+    for (which, strip) in layout::divider_strips(area, &panes, app.config.ui.layout_mode) {
+        hits.push(strip, hit::Target::Divider(which));
+    }
+    if let Some(band) = app.band_rect() {
+        frame.render_widget(
+            Block::default().borders(Borders::ALL).border_style(Style::default().fg(app.theme.accent)),
+            band,
+        );
+    }
 
     if matches!(app.mode, Mode::Help) {
         render_help(frame, area, app);

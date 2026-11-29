@@ -62,6 +62,12 @@ impl HitMap {
         self.regions.push((rect, target));
     }
 
+    /// Every recorded row region with its entry index (only rows that were
+    /// drawn, so the count follows the window and not the directory size).
+    pub fn rows(&self) -> Vec<(Rect, usize)> {
+        self.regions.iter().filter_map(|(r, t)| if let Target::Row(i) = t { Some((*r, *i)) } else { None }).collect()
+    }
+
     /// The target under cell (x, y); the last pushed matching region wins.
     pub fn at(&self, x: u16, y: u16) -> Option<Target> {
         self.regions
