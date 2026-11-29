@@ -53,8 +53,12 @@ package() {
     install -Dm644 "CHANGELOG.md" "$pkgdir/usr/share/doc/$pkgname/CHANGELOG.md"
 
     install -Dm755 "packaging/fim-filemanager1" "$pkgdir/usr/bin/fim-filemanager1"
+    # The D-Bus activation file is NOT installed system-wide: Nautilus, Dolphin,
+    # Thunar and Nemo ship a file at that path, and taking over "Show in
+    # folder" for every user is an opt-in. It is shipped as an example; run
+    # install.sh (or copy it to ~/.local/share/dbus-1/services/) to enable it.
     install -Dm644 "packaging/org.freedesktop.FileManager1.service" \
-        "$pkgdir/usr/share/dbus-1/services/org.freedesktop.FileManager1.service"
+        "$pkgdir/usr/share/doc/$pkgname/examples/org.freedesktop.FileManager1.service"
 
     install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/fim.desktop" <<EOF
 [Desktop Entry]
