@@ -6,7 +6,8 @@ pub mod text;
 pub mod video;
 
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 /// A theme role for a glyph segment. Kept independent of any UI framework
@@ -72,9 +73,63 @@ pub struct PreviewRequest {
     pub video_thumbs: bool,
 }
 
+/// A one-item mailbox where a newer value replaces an unconsumed older one,
+/// so the worker always sees the most recent request. The worker sleeps on a
+/// condvar (no polling).
+pub struct LatestSlot<T> {
+    state: Mutex<(Option<T>, bool)>,
+    cv: Condvar,
+}
+
+impl<T> LatestSlot<T> {
+    pub fn new() -> Self {
+        Self { state: Mutex::new((None, false)), cv: Condvar::new() }
+    }
+
+    /// Store `value`, replacing any request not yet taken.
+    pub fn put(&self, value: T) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.0 = Some(value);
+        self.cv.notify_one();
+    }
+
+    /// Mark the slot closed; a blocked `take` returns None.
+    pub fn close(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.1 = true;
+        self.cv.notify_all();
+    }
+
+    /// Block until a value is available (returns it) or the slot closes.
+    pub fn take(&self) -> Option<T> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(v) = s.0.take() {
+                return Some(v);
+            }
+            if s.1 {
+                return None;
+            }
+            s = self.cv.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl<T> Default for LatestSlot<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct Previewer {
-    sender: SyncSender<PreviewRequest>,
+    slot: Arc<LatestSlot<PreviewRequest>>,
     pub receiver: Receiver<(PathBuf, PreviewContent)>,
+}
+
+impl Drop for Previewer {
+    fn drop(&mut self) {
+        self.slot.close();
+    }
 }
 
 impl Default for Previewer {
@@ -85,21 +140,22 @@ impl Default for Previewer {
 
 impl Previewer {
     pub fn new() -> Self {
-        let (req_tx, req_rx) = mpsc::sync_channel::<PreviewRequest>(1);
+        let slot = Arc::new(LatestSlot::<PreviewRequest>::new());
+        let worker_slot = Arc::clone(&slot);
         let (res_tx, res_rx) = mpsc::channel::<(PathBuf, PreviewContent)>();
 
         thread::spawn(move || {
             let truecolor = image::detect_truecolor();
             let graphics = image::detect_graphics_format();
             let passthrough = image::detect_passthrough();
-            while let Ok(req) = req_rx.recv() {
+            while let Some(req) = worker_slot.take() {
                 let content = render_preview(&req, truecolor, graphics, passthrough);
                 let _ = res_tx.send((req.path, content));
             }
         });
 
         Self {
-            sender: req_tx,
+            slot,
             receiver: res_rx,
         }
     }
@@ -121,8 +177,8 @@ impl Previewer {
             max_text_lines,
             video_thumbs,
         };
-        // Bounded channel: discard request if worker is busy with previous item
-        let _ = self.sender.try_send(req);
+        // Latest wins: a request the worker has not started yet is replaced.
+        self.slot.put(req);
     }
 }
 
@@ -324,6 +380,34 @@ fn render_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_slot_keeps_only_the_newest_request() {
+        let slot = LatestSlot::new();
+        slot.put(1);
+        slot.put(2);
+        slot.put(3);
+        assert_eq!(slot.take(), Some(3));
+        slot.put(4);
+        assert_eq!(slot.take(), Some(4));
+        slot.close();
+        assert_eq!(slot.take(), None);
+    }
+
+    #[test]
+    fn latest_slot_wakes_blocked_taker_and_close_releases_it() {
+        let slot = Arc::new(LatestSlot::new());
+        let s2 = Arc::clone(&slot);
+        let h = thread::spawn(move || (s2.take(), s2.take()));
+        slot.put("a");
+        // The worker may take "a" before or after a second put; either way
+        // the final close ends it and the newest value is never lost.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        slot.close();
+        let (first, second) = h.join().unwrap();
+        assert_eq!(first, Some("a"));
+        assert_eq!(second, None);
+    }
 
     fn caption(g: &[GlyphLine]) -> String {
         g.iter()

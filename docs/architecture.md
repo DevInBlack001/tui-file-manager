@@ -108,7 +108,10 @@ last.
 `App::on_mouse` ends any gesture on a button release first, hands events to the
 open overlay (context menu, drop choice, ZFS popups) when there is one, and
 otherwise routes by `Target`: click, double-click (`ClickTracker` in `mouse.rs`,
-same cell within 350 ms), wheel, right-click menu, scrollbar and toolbar clicks.
+same cell within 350 ms), wheel (file list and sidebar; the preview pane has no
+scroll), right-click menu, toolbar clicks and the file list scrollbar
+(`DragState::Scrollbar`: click or drag maps the pointer row on the track to an
+entry index in O(1) and moves the cursor, the window follows).
 
 Drag and drop is the `DragState` enum in `mouse.rs`:
 
@@ -139,7 +142,9 @@ runs `mouse::parse_paste` (absolute paths and `file://` URIs, percent decoded,
 capped in bytes and count), checks existence, and opens the same `DropChoice`
 into the current folder. More than 16 paths are checked on a background thread
 (`BgMsg::DropChecked`). In text prompts and search a paste is inserted as one
-line. Pastes during a drag are ignored.
+line. Pastes during a drag are ignored. A `file://host/path` URI whose
+authority is not empty or `localhost` is dropped (the path is not local), so a
+paste containing only such URIs does nothing.
 
 ### ui/
 

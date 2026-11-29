@@ -29,7 +29,7 @@ fim targets **Arch Linux and its derivatives**: Omarchy, EndeavourOS, Manjaro, C
 - Send selected entries directly to a remote host over SSH (`u`), using `ftctl`'s rsync-style `user@host:/path` destination spec. Authentication and host trust stay entirely with the system's own SSH.
 - Search/filter, sort by name/size/mtime/type, hidden-file toggle, and a "goto path" prompt.
 - Open the focused file in `nvim` by default (offers to install it if missing, falling back to `$EDITOR` otherwise), via `xdg-open`, or via "open with" (`O`), which offers a picker of installed applications discovered from `.desktop` MIME associations (this naturally includes Wine/Proton-wrapped apps too, since Lutris/Bottles/Heroic/Wine installers register ordinary `.desktop` entries) before falling back to a free-text command.
-- GUI-style chrome drawn entirely from the live theme: rounded panels, a clickable toolbar (back, forward, up, new folder, view, layout, theme) and breadcrumb bar, hover highlights, scrollbars, and a pill-style status bar. Directories are marked by color and icon, with no trailing `/`.
+- GUI-style chrome drawn entirely from the live theme: rounded panels, a clickable toolbar (back, forward, up, new folder, view, layout, theme) and breadcrumb bar, hover highlights, a file list scrollbar, and a pill-style status bar. Directories are marked by color and icon, with no trailing `/`.
 - Full mouse support on top of the keyboard UI: click, double-click, wheel, right-click context menu, rubber-band selection, and draggable pane dividers. Terminals without mouse reporting keep working by keyboard alone.
 - Drag and drop inside fim: drag files onto a folder, a breadcrumb segment, a sidebar bookmark or device, or the trash zone. Folder drops ask Copy, Move or Cancel first. Custom bookmarks can be dragged to reorder.
 - Paths pasted from a GUI file manager (plain paths or `file://` URIs, through bracketed paste) are treated as an external drop into the current folder, with the same Copy, Move or Cancel choice.
@@ -119,10 +119,10 @@ Run `fim` from any directory. Press `?` at any time for the full keybinding refe
 | Gesture | Action |
 |---|---|
 | Click a row | Move the cursor there; double-click opens it |
-| Click a sidebar item or breadcrumb segment | Go there |
+| Click a sidebar item or breadcrumb segment | Go there (the last breadcrumb segment opens the goto prompt) |
 | Click a toolbar button | Back, forward, up, new folder, cycle view, cycle layout, refresh listing and theme |
-| Wheel | Scroll the list or preview under the pointer (also the Trash and Open with pickers) |
-| Click or drag a scrollbar | Scroll |
+| Wheel | Scroll the file list or sidebar under the pointer (also the Trash and Open with pickers). The preview pane does not scroll |
+| Click or drag the file list scrollbar | Jump to that position and scroll proportionally (only the file list has a scrollbar) |
 | Right-click a row, blank space or a device | Context menu (Open, Open with, Copy, Cut, Paste, Rename, Move to Trash, Properties, New Folder, Eject) |
 | Drag a row onto a folder, breadcrumb, sidebar bookmark or device | Drop popup: Copy (`c`), Move (`m`) or Cancel (`Esc`) |
 | Drag a row onto the trash zone | Move to trash |

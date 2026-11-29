@@ -160,7 +160,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
 fn render_open_with_picker(frame: &mut Frame, area: Rect, app: &App, apps: &[crate::fs::desktop_apps::DesktopApp], selected: usize) {
     let theme = &app.theme;
-    let popup = centered_rect(60, 60, area);
+    let popup = open_with_rect(area);
 
     frame.render_widget(Clear, popup);
     let block = Block::default()
@@ -210,7 +210,7 @@ fn render_trash(
     marked: &std::collections::HashSet<usize>,
 ) {
     let theme = &app.theme;
-    let popup = centered_rect(85, 75, area);
+    let popup = trash_rect(area);
 
     frame.render_widget(Clear, popup);
     let block = Block::default()
@@ -270,7 +270,7 @@ fn render_trash(
 
 fn render_help(frame: &mut Frame, area: Rect, app: &App) {
     let theme = &app.theme;
-    let popup = centered_rect(80, 70, area);
+    let popup = help_rect(area);
 
     frame.render_widget(Clear, popup);
     let block = Block::default()
@@ -340,6 +340,19 @@ fn centered_rect_within(area: Rect, row_from_top: u16) -> Rect {
         width: area.width,
         height: 1,
     }
+}
+
+/// Popup rects shared by the renderers and App::overlay_rect.
+pub fn open_with_rect(area: Rect) -> Rect {
+    centered_rect(60, 60, area)
+}
+
+pub fn trash_rect(area: Rect) -> Rect {
+    centered_rect(85, 75, area)
+}
+
+pub fn help_rect(area: Rect) -> Rect {
+    centered_rect(80, 70, area)
 }
 
 fn centered_rect(pct_x: u16, pct_y: u16, area: Rect) -> Rect {

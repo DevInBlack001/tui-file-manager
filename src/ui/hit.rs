@@ -71,6 +71,16 @@ impl HitMap {
         self.regions.iter().filter_map(|(r, t)| if let Target::Row(i) = t { Some((*r, *i)) } else { None }).collect()
     }
 
+    /// The last recorded rectangle for `target`, if it was drawn.
+    pub fn rect_of(&self, target: Target) -> Option<Rect> {
+        self.regions.iter().rev().find(|(_, t)| *t == target).map(|(r, _)| *r)
+    }
+
+    #[cfg(test)]
+    pub fn regions_have_scrollbar(&self) -> bool {
+        self.rect_of(Target::Scrollbar(ScrollTarget::List)).is_some()
+    }
+
     /// The target under cell (x, y); the last pushed matching region wins.
     pub fn at(&self, x: u16, y: u16) -> Option<Target> {
         self.regions

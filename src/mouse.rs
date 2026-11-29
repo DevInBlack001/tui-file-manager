@@ -41,13 +41,29 @@ pub enum DragState {
     Band { anchor: (u16, u16) },
     /// Dragging a pane divider.
     Resize { which: Divider },
+    /// Dragging the file list scrollbar.
+    Scrollbar,
 }
 
 impl DragState {
     /// True while something is being carried (the ghost is drawn).
     pub fn is_active(&self) -> bool {
-        matches!(self, DragState::Dragging { .. } | DragState::Bookmark { .. } | DragState::Band { .. } | DragState::Resize { .. })
+        matches!(self, DragState::Dragging { .. } | DragState::Bookmark { .. } | DragState::Band { .. } | DragState::Resize { .. } | DragState::Scrollbar)
     }
+}
+
+/// Entry index a pointer at screen row `y` maps to on a scrollbar track
+/// `bar` for a list of `total` entries. O(1), whatever the list size.
+pub fn scrollbar_index(y: u16, bar: Rect, total: usize) -> usize {
+    if total == 0 || bar.height == 0 {
+        return 0;
+    }
+    let span = (bar.height - 1) as u64;
+    let pos = y.saturating_sub(bar.y).min(bar.height - 1) as u64;
+    if span == 0 {
+        return 0;
+    }
+    ((pos * (total as u64 - 1)) / span) as usize
 }
 
 /// Where a drop would land.
@@ -300,12 +316,12 @@ mod tests {
         std::fs::create_dir_all(a.join("sub")).unwrap();
         let f = dir.path().join("f");
         std::fs::write(&f, b"x").unwrap();
-        assert!(validate_payload(&[f.clone()], &a).is_ok());
-        assert!(validate_payload(&[a.clone()], &a.join("sub")).is_err());
+        assert!(validate_payload(std::slice::from_ref(&f), &a).is_ok());
+        assert!(validate_payload(std::slice::from_ref(&a), &a.join("sub")).is_err());
         // A symlink to a payload dir is a descendant once canonicalized.
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&a, &link).unwrap();
-        assert!(validate_payload(&[a.clone()], &link).is_err());
+        assert!(validate_payload(std::slice::from_ref(&a), &link).is_err());
         std::fs::remove_file(&f).unwrap();
         let e = validate_payload(&[f], &a).unwrap_err();
         assert!(e.contains("no longer exists"), "{e}");
@@ -351,5 +367,23 @@ mod tests {
         let junk: String = (1u8..=255).map(|b| b as char).filter(|c| *c != '/').collect();
         assert!(parse_paste(&junk).is_empty());
         assert!(parse_paste("").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod scrollbar_tests {
+    use super::*;
+
+    #[test]
+    fn scrollbar_index_maps_track_to_entries() {
+        let bar = Rect::new(9, 4, 1, 20);
+        assert_eq!(scrollbar_index(4, bar, 10_000), 0);
+        assert_eq!(scrollbar_index(23, bar, 10_000), 9_999);
+        assert_eq!(scrollbar_index(0, bar, 10_000), 0, "above the track clamps");
+        assert_eq!(scrollbar_index(99, bar, 10_000), 9_999, "below the track clamps");
+        let mid = scrollbar_index(14, bar, 10_000);
+        assert!(mid > 4_000 && mid < 6_000, "{mid}");
+        assert_eq!(scrollbar_index(5, Rect::new(0, 0, 1, 1), 50), 0);
+        assert_eq!(scrollbar_index(5, bar, 0), 0);
     }
 }

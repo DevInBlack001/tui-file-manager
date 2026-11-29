@@ -8,8 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- GUI-style chrome drawn from the live theme: rounded panels, a clickable toolbar (back, forward, up, new folder, view, layout, theme), a breadcrumb bar, hover highlights, scrollbars and a pill-style status bar.
-- Mouse support: click, double-click, wheel scrolling, a right-click context menu (Open, Open with, Copy, Cut, Paste, Rename, Move to Trash, Properties, New Folder, Eject), and clickable breadcrumbs, sidebar items and scrollbars.
+- GUI-style chrome drawn from the live theme: rounded panels, a clickable toolbar (back, forward, up, new folder, view, layout, theme), a breadcrumb bar, hover highlights, a file list scrollbar and a pill-style status bar.
+- Mouse support: click, double-click, wheel scrolling, a right-click context menu (Open, Open with, Copy, Cut, Paste, Rename, Move to Trash, Properties, New Folder, Eject), and clickable breadcrumbs and sidebar items plus a clickable, draggable file list scrollbar. Wheel scrolling applies to the file list and sidebar; the preview pane does not scroll.
 - Drag and drop inside fim: drag entries onto a folder, breadcrumb segment, sidebar bookmark or device, or the trash zone. Folder drops ask Copy, Move or Cancel first. Custom bookmarks can be dragged to reorder (this session only).
 - Paste drops: file paths pasted from a GUI file manager (plain paths or `file://` URIs, through bracketed paste) offer Copy or Move into the current folder. Large pastes are checked on a background thread.
 - Rubber-band selection by dragging on blank list space (`Ctrl` adds to the selection).
@@ -26,6 +26,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `.map` source maps show a short summary (version, source count, first names); a map that does not parse as JSON within 256 KiB shows its first 2 KiB.
 - Minified single-line text no longer reaches the UI as a huge line: plain reads stop at 1 MiB, lines are clipped to 1000 characters, and such files skip `bat`.
 - Directories no longer show a trailing `/` in the file list and the trash browser; color and icon mark them. Symlink (`@`) and broken symlink (`!`) suffixes stay.
+
+### Fixed
+
+- Popups opened over an image preview were partly erased; the image is now cleared before the frame is drawn, and Help, Open with and Trash also hide the image.
+- Fast `j`/`k` could leave the preview stuck on "loading..."; the preview worker now always takes the newest request.
+- Ctrl-C cancels a drag, band, resize or open context menu instead of being ignored.
+- Eject from the context menu acts on the device the menu was opened on, even if the device list changes meanwhile.
+- A finished background drop or pool check no longer opens a popup under an active drag, and a stale one clears its "checking" status.
+- Clicking the last breadcrumb segment opens the goto prompt.
 
 ### Removed
 

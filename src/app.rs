@@ -25,7 +25,7 @@ use crate::fs::xdg::XdgDirs;
 use crate::preview::{PreviewContent, Previewer};
 use crate::theme::Theme;
 use crate::mouse::{self, ClickTracker, DragState, DropDest};
-use crate::ui::hit::{Divider, HitMap, PopupBtn, Target, ToolbarBtn};
+use crate::ui::hit::{Divider, HitMap, PopupBtn, ScrollTarget, Target, ToolbarBtn};
 
 // ---------------------------------------------------------------------------
 // Action - things app.rs cannot do itself because it does not own the
@@ -305,6 +305,9 @@ pub struct App {
     /// are only reachable by focusing the sidebar and using `j`/`k`/`Enter`.
     pub sidebar_focused: bool,
     pub sidebar_cursor: usize,
+    /// Mount path of the device a sidebar context menu was opened on, so a
+    /// device-list refresh while the menu is open cannot retarget Eject.
+    menu_device: Option<PathBuf>,
 
     previewer: Previewer,
     pub preview_content: PreviewContent,
@@ -478,6 +481,7 @@ impl App {
             last_drag_draw: Instant::now(),
             drag_deferred: false,
             click_path: None,
+            menu_device: None,
             history: Vec::new(),
             forward: Vec::new(),
             sidebar_scroll: None,
@@ -702,11 +706,11 @@ impl App {
                 BgMsg::DropChecked { paths, dest, result } => {
                     self.tasks_running = self.tasks_running.saturating_sub(1);
                     match result {
-                        Ok(()) if matches!(self.mode, Mode::Normal) => {
+                        Ok(()) if matches!(self.mode, Mode::Normal) && !self.drag.is_active() => {
                             self.mode = Mode::DropChoice { paths, dest };
                             self.status = None;
                         }
-                        Ok(()) => {}
+                        Ok(()) => self.set_status("drop cancelled".to_string()),
                         Err(e) => self.set_error(e),
                     }
                 }
@@ -725,15 +729,11 @@ impl App {
                     self.tasks_running = self.tasks_running.saturating_sub(1);
                     match result {
                         Ok(pools) if pools.is_empty() => self.set_status("no importable ZFS pools".to_string()),
-                        Ok(pools) if matches!(self.mode, Mode::Normal) => {
+                        Ok(pools) if matches!(self.mode, Mode::Normal) && !self.drag.is_active() => {
                             self.mode = Mode::ZfsImportPicker { pools, selected: 0 };
                             self.status = None;
                         }
-                        Ok(_) => {
-                            if self.status.as_ref().is_some_and(|s| s.live) {
-                                self.status = None;
-                            }
-                        }
+                        Ok(_) => self.set_status("pool list cancelled".to_string()),
                         Err(e) => self.set_error(e),
                     }
                 }
@@ -975,6 +975,9 @@ impl App {
             Mode::DropChoice { .. } => Some(crate::ui::menu::drop_popup_rect(self.screen)),
             Mode::ConfirmZfsExport { .. } => Some(crate::ui::menu::zfs_confirm_rect(self.screen)),
             Mode::ZfsImportPicker { pools, .. } => Some(crate::ui::menu::zfs_picker_rect(pools.len(), self.screen)),
+            Mode::Help => Some(crate::ui::help_rect(self.screen)),
+            Mode::OpenWithPicker { .. } => Some(crate::ui::open_with_rect(self.screen)),
+            Mode::Trash { .. } => Some(crate::ui::trash_rect(self.screen)),
             Mode::Normal if matches!(self.drag, DragState::Resize { .. }) => Some(self.screen),
             Mode::Normal if matches!(self.drag, DragState::Band { .. }) => self.band_rect(),
             Mode::Normal => self.ghost_label().map(|l| crate::ui::menu::ghost_rect(&l, self.mouse_pos, self.screen)),
@@ -1012,6 +1015,7 @@ impl App {
             Some(Target::ListBlank) => {}
             Some(Target::SidebarItem(i)) if self.is_device_index(i) => {
                 self.sidebar_cursor = i;
+                self.menu_device = self.flattened_bookmarks().get(i).map(|b| b.path.clone());
             }
             _ => return,
         }
@@ -1038,6 +1042,11 @@ impl App {
                 self.drag = DragState::Resize { which };
                 self.hover = None;
                 self.mark_dirty();
+                return;
+            }
+            Some(Target::Scrollbar(ScrollTarget::List)) => {
+                self.drag = DragState::Scrollbar;
+                self.hover = None;
                 return;
             }
             Some(Target::ListBlank) if !ev.modifiers.contains(KeyModifiers::SHIFT) => {
@@ -1188,6 +1197,12 @@ impl App {
                 if prev_pos != self.mouse_pos {
                     self.apply_band();
                     self.request_drag_redraw();
+                }
+                return;
+            }
+            DragState::Scrollbar => {
+                if prev_pos != self.mouse_pos {
+                    self.scrollbar_to(self.mouse_pos.1);
                 }
                 return;
             }
@@ -1440,7 +1455,15 @@ impl App {
             MenuAction::Rename => self.begin_rename(),
             MenuAction::Trash => self.trash_selection(),
             MenuAction::NewFolder => self.mode = Mode::Prompt(PromptKind::Mkdir, Input::default()),
-            MenuAction::Eject => self.eject_sidebar_cursor(),
+            MenuAction::Eject => {
+                let captured = self.menu_device.take();
+                let found = captured
+                    .and_then(|p| self.bookmarks.devices.iter().find(|d| d.path == p).cloned());
+                match found {
+                    Some(bm) => self.eject_bookmark(bm),
+                    None => self.set_status("device is no longer present".to_string()),
+                }
+            }
             // There is no focusable stats pane or properties dialog; the
             // stats panel under the preview already shows the focused entry.
             MenuAction::Properties => self.set_status("properties: see the stats panel under the preview".to_string()),
@@ -1499,8 +1522,10 @@ impl App {
                 if i + 1 < segs {
                     let path = crate::ui::chrome::crumb_path(&self.cwd, i);
                     self.navigate_to(path);
-                    self.mark_dirty();
+                } else {
+                    self.mode = Mode::GotoPath(Input::default());
                 }
+                self.mark_dirty();
             }
             Target::Toolbar(btn) => {
                 match btn {
@@ -1514,9 +1539,24 @@ impl App {
                 }
                 self.mark_dirty();
             }
-            // Blank list space, scrollbars and the rest arrive with later
-            // mouse work; a plain click there changes nothing.
+            Target::Scrollbar(ScrollTarget::List) => self.scrollbar_to(ev.row),
+            // Blank list space and the rest: a plain click changes nothing.
             _ => {}
+        }
+    }
+
+    /// Move the cursor to the position the pointer row `y` marks on the list
+    /// scrollbar; the window follows the cursor.
+    fn scrollbar_to(&mut self, y: u16) {
+        let Some(bar) = self.hits.rect_of(Target::Scrollbar(ScrollTarget::List)) else { return };
+        let total = self.visible_entries().len();
+        if total == 0 {
+            return;
+        }
+        let idx = mouse::scrollbar_index(y, bar, total);
+        if idx != self.cursor {
+            self.set_cursor(idx);
+            self.mark_dirty();
         }
     }
 
@@ -1842,6 +1882,10 @@ impl App {
             return;
         }
         let Some(bm) = self.flattened_bookmarks().get(self.sidebar_cursor).map(|bm| (*bm).clone()) else { return };
+        self.eject_bookmark(bm);
+    }
+
+    fn eject_bookmark(&mut self, bm: Bookmark) {
         match eject_route(&bm, &crate::core::mounts::system_zfs_pools()) {
             EjectRoute::Zfs(pool) => self.mode = Mode::ConfirmZfsExport { pool },
             EjectRoute::Refused(pool) => self.set_error(system_pool_message(&pool)),
@@ -2523,8 +2567,13 @@ impl App {
             return Action::None;
         }
 
+        let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+        if ctrl_c && matches!(self.mode, Mode::ContextMenu { .. }) {
+            self.close_menu();
+            return Action::None;
+        }
         if self.drag.is_active() {
-            if key.code == KeyCode::Esc {
+            if key.code == KeyCode::Esc || ctrl_c {
                 self.cancel_gesture();
             }
             return Action::None;
@@ -3172,10 +3221,11 @@ mod mouse_tests {
         app.hits.push(Rect::new(0, 30, 5, 1), Target::Crumb(n - 2));
         app.on_mouse(press(1, 30));
         assert_eq!(app.cwd, dir.path());
-        // Clicking the current (last) segment is a no-op.
+        // Clicking the current (last) segment opens the goto prompt.
         app.hits.push(Rect::new(6, 30, 5, 1), Target::Crumb(n - 2));
         app.on_mouse(press(7, 30));
         assert_eq!(app.cwd, dir.path());
+        assert!(matches!(app.mode, Mode::GotoPath(_)));
     }
 
     #[test]
@@ -3301,7 +3351,45 @@ mod mouse_tests {
         let mut app = test_app(&dir);
         app.hits.push(Rect::new(50, 0, 1, 10), Target::Scrollbar(ScrollTarget::List));
         app.on_mouse(press(50, 3));
+        assert_eq!(app.cursor, 1, "3 of 9 track rows over 4 entries");
+    }
+
+    #[test]
+    fn scrollbar_click_jumps_and_drag_scrolls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        for n in 0..96 {
+            std::fs::write(dir.path().join(format!("f{n:03}")), b"x").unwrap();
+        }
+        app.reload_listing();
+        let total = app.visible_entries().len();
+        assert_eq!(total, 100);
+        app.hits.push(Rect::new(50, 0, 1, 11), Target::Scrollbar(ScrollTarget::List));
+        app.on_mouse(press(50, 5));
+        assert_eq!(app.cursor, 5 * 99 / 10);
+        assert!(matches!(app.drag, DragState::Scrollbar));
+        app.on_mouse(ev(MouseEventKind::Drag(MouseButton::Left), 50, 10, KeyModifiers::NONE));
+        assert_eq!(app.cursor, 99);
+        app.on_mouse(ev(MouseEventKind::Drag(MouseButton::Left), 50, 0, KeyModifiers::NONE));
         assert_eq!(app.cursor, 0);
+        app.on_mouse(ev(MouseEventKind::Up(MouseButton::Left), 50, 0, KeyModifiers::NONE));
+        assert!(matches!(app.drag, DragState::Idle));
+        app.on_mouse(ev(MouseEventKind::ScrollDown, 50, 3, KeyModifiers::NONE));
+        assert_eq!(app.cursor, 3);
+    }
+
+    #[test]
+    fn scrollbar_is_hit_registered_only_when_list_overflows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        draw_app(&mut app, 100, 30);
+        assert!(!app.hits.regions_have_scrollbar());
+        for n in 0..60 {
+            std::fs::write(dir.path().join(format!("f{n:03}")), b"x").unwrap();
+        }
+        app.reload_listing();
+        draw_app(&mut app, 100, 30);
+        assert!(app.hits.regions_have_scrollbar());
     }
 
     fn draw_app(app: &mut App, w: u16, h: u16) -> (ratatui::Terminal<ratatui::backend::TestBackend>, Rect) {
@@ -3535,6 +3623,20 @@ mod mouse_tests {
         app.mode = Mode::ContextMenu { items: items.clone(), selected: 0, at: (2, 2) };
         assert!(!app.overlay_over_preview());
         app.mode = Mode::ContextMenu { items, selected: 0, at: (45, 2) };
+        assert!(app.overlay_over_preview());
+    }
+
+    #[test]
+    fn large_centered_popups_count_as_overlays_over_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.screen = Rect::new(0, 0, 100, 30);
+        app.preview_area = Rect::new(50, 0, 50, 28);
+        app.mode = Mode::Help;
+        assert!(app.overlay_over_preview());
+        app.mode = Mode::OpenWithPicker { apps: vec![], selected: 0 };
+        assert!(app.overlay_over_preview());
+        app.mode = Mode::Trash { items: vec![], selected: 0, marked: HashSet::new() };
         assert!(app.overlay_over_preview());
     }
 
@@ -4044,6 +4146,31 @@ mod mouse_tests {
     }
 
     #[test]
+    fn stale_drop_and_zfs_results_cancel_with_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        let paths = vec![dir.path().join("a.txt")];
+        let dest = dir.path().join("adir");
+        // Not in Normal mode: live status clears, "drop cancelled" shown.
+        app.set_live("checking 2000 items...".to_string());
+        app.mode = Mode::Help;
+        app.bg_tx.send(BgMsg::DropChecked { paths: paths.clone(), dest: dest.clone(), result: Ok(()) }).unwrap();
+        app.poll_background();
+        assert!(app.status.as_ref().is_some_and(|s| s.text == "drop cancelled" && !s.live));
+        assert!(matches!(app.mode, Mode::Help));
+        // During a drag: no popup under the drag.
+        app.mode = Mode::Normal;
+        app.drag = DragState::Dragging { paths: paths.clone(), hover: None };
+        app.bg_tx.send(BgMsg::DropChecked { paths, dest, result: Ok(()) }).unwrap();
+        app.poll_background();
+        assert!(matches!(app.mode, Mode::Normal));
+        app.bg_tx.send(BgMsg::ZfsListed(Ok(vec!["tank".to_string()]))).unwrap();
+        app.poll_background();
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.status.as_ref().is_some_and(|s| s.text == "pool list cancelled"));
+    }
+
+    #[test]
     fn ghost_rect_uses_cell_width() {
         let area = Rect::new(0, 0, 80, 24);
         let r = crate::ui::menu::ghost_rect("\u{4e2d}\u{6587}", (5, 5), area);
@@ -4211,6 +4338,27 @@ mod mouse_tests {
         app.on_key(key(KeyCode::Esc));
         assert!(matches!(app.drag, DragState::Idle));
         assert_eq!(sel_names(&app), vec!["a.txt"]);
+    }
+
+    #[test]
+    fn ctrl_c_cancels_gestures_and_menu_without_quitting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = band_app(&dir);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        app.selected.insert(dir.path().join("a.txt"));
+        app.on_mouse(press(5, 10));
+        app.on_mouse(drag_ev(5, 2));
+        assert!(matches!(app.drag, DragState::Band { .. }));
+        assert!(matches!(app.on_key(ctrl_c), Action::None));
+        assert!(matches!(app.drag, DragState::Idle));
+        assert_eq!(sel_names(&app), vec!["a.txt"]);
+        assert!(!app.should_quit);
+        let items = app.menu_items_for(Some(Target::Row(0)));
+        app.mode = Mode::ContextMenu { items, selected: 0, at: (2, 2) };
+        assert!(matches!(app.on_key(ctrl_c), Action::None));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(!app.should_quit);
+        assert!(matches!(app.on_key(ctrl_c), Action::Quit));
     }
 
     #[test]
@@ -4461,6 +4609,23 @@ mod mouse_tests {
         assert_eq!(items, vec![MenuAction::Eject]);
         app.on_key(key(KeyCode::Enter));
         assert!(matches!(&app.mode, Mode::ConfirmZfsExport { pool } if pool == "tank"));
+    }
+
+    #[test]
+    fn eject_from_menu_targets_the_device_captured_at_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = zfs_app(&dir, Arc::new(FakeRunner::ok("")));
+        app.bookmarks.devices[0].path = dir.path().join("d0");
+        app.bookmarks.devices[1].path = dir.path().join("d1");
+        let idx = app.bookmarks.sections.len() + app.bookmarks.custom.len();
+        app.hits.push(Rect::new(30, 10, 15, 1), Target::SidebarItem(idx));
+        app.sidebar_focused = false;
+        app.on_mouse(rclick(31, 10));
+        // A mounts poll removes the first device: index idx now names "usb".
+        app.bookmarks.devices.remove(0);
+        app.on_key(key(KeyCode::Enter));
+        assert!(matches!(app.mode, Mode::Normal), "the removed ZFS device must not be confirmed, nor usb ejected");
+        assert_eq!(app.status.as_ref().unwrap().text, "device is no longer present");
     }
 
     #[test]

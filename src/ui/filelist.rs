@@ -181,6 +181,9 @@ fn render_table(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entrie
     }
     // The scrollbar rides on the right border of the list pane.
     let bar = Rect::new(inner.x + inner.width, inner.y, 1, inner.height);
+    if entries.len() > visible_height && bar.height > 0 {
+        hits.push(bar, Target::Scrollbar(crate::ui::hit::ScrollTarget::List));
+    }
     crate::ui::chrome::scrollbar(frame, bar, entries.len(), start, visible_height, theme);
 
     let rows: Vec<Row> = entries[start..end]

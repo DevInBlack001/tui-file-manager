@@ -69,3 +69,6 @@ directory preview renderers. See [testing.md](testing.md).
   `src/app.rs`, `resolve_desktop_exec` in `src/fs/desktop_apps.rs`).
 - Symlink checks on previews use `is_symlink()` followed by an open, not
   `O_NOFOLLOW`, leaving a narrow race window (see [security.md](security.md)).
+- A pasted `file://host/path` URI with a non-local authority (anything other
+  than empty or `localhost`) is dropped by `mouse::parse_paste`, since the path
+  is not on this machine. A paste holding only such URIs does nothing.

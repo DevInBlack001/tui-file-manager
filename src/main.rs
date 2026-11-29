@@ -88,8 +88,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
 
         if app.needs_redraw {
             app.needs_redraw = false;
-            terminal.draw(|frame| ui::draw(frame, app))?;
-            sync_preview_graphics(terminal, app, &mut graphics_shown)?;
+            draw_frame(terminal, app, &mut graphics_shown)?;
         }
 
         if !event::poll(app.next_deadline(Instant::now()))? {
@@ -134,6 +133,44 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
         }
     }
     finish(graphics_shown)
+}
+
+/// One frame: an image that is going away is cleared BEFORE ratatui draws,
+/// so a popup drawn over the old image area lands on blanked cells and is
+/// not erased afterwards. New images are blitted after the draw.
+fn draw_frame(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    graphics_shown: &mut Option<(PathBuf, Rect)>,
+) -> io::Result<()> {
+    let wanted = desired_graphics(app).map(|(p, _)| (p, app.preview_area));
+    if pre_clear_needed(wanted, graphics_shown.as_ref().map(|(p, a)| (p.as_path(), *a))) {
+        if let Some((_, old_area)) = graphics_shown.take() {
+            clear_graphics_area(terminal.backend_mut(), old_area)?;
+        }
+    }
+    terminal.draw(|frame| ui::draw(frame, app))?;
+    sync_preview_graphics(terminal, app, graphics_shown)
+}
+
+/// True when the image currently on screen must be cleared before this
+/// frame is drawn (it is going away, or changing path or position).
+fn pre_clear_needed(wanted: Option<(&std::path::Path, Rect)>, shown: Option<(&std::path::Path, Rect)>) -> bool {
+    match (shown, wanted) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(s), Some(w)) => s != w,
+    }
+}
+
+/// The image that should be on screen right now, if any. Hidden in the
+/// Disks layout and while an overlay covers the preview pane.
+fn desired_graphics(app: &App) -> Option<(&std::path::Path, &[u8])> {
+    if app.config.ui.layout_mode == crate::config::LayoutMode::Disks || app.overlay_over_preview() {
+        None
+    } else {
+        app.preview_graphics()
+    }
 }
 
 fn finish(graphics_shown: Option<(PathBuf, Rect)>) -> io::Result<()> {
@@ -203,13 +240,7 @@ fn sync_preview_graphics(
     // as "no graphics to show" (clearing anything already drawn there).
     // An overlay over the preview pane would be overdrawn by the image, so
     // the image is cleared while it is open and re-blitted when it closes.
-    let graphics = if app.config.ui.layout_mode == crate::config::LayoutMode::Disks || app.overlay_over_preview() {
-        None
-    } else {
-        app.preview_graphics()
-    };
-
-    match graphics {
+    match desired_graphics(app) {
         Some((path, bytes)) => {
             let area = app.preview_area;
             let already_shown = graphics_shown
@@ -317,4 +348,25 @@ fn install_panic_hook() {
         let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture, DisableBracketedPaste);
         original(panic_info);
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn image_going_away_is_cleared_before_draw() {
+        let r = Rect::new(1, 1, 30, 10);
+        let p = Path::new("/a.png");
+        // An overlay opened: nothing wanted while an image is shown.
+        assert!(pre_clear_needed(None, Some((p, r))));
+        // Different image or moved pane.
+        assert!(pre_clear_needed(Some((Path::new("/b.png"), r)), Some((p, r))));
+        assert!(pre_clear_needed(Some((p, Rect::new(2, 1, 30, 10))), Some((p, r))));
+        // Unchanged or nothing shown: no early clear.
+        assert!(!pre_clear_needed(Some((p, r)), Some((p, r))));
+        assert!(!pre_clear_needed(Some((p, r)), None));
+        assert!(!pre_clear_needed(None, None));
+    }
 }
