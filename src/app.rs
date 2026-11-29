@@ -119,6 +119,16 @@ impl Input {
     }
 }
 
+/// Keep the pasted paths that exist, then run the normal payload checks.
+fn check_pasted(paths: Vec<PathBuf>, dest: &Path) -> (Vec<PathBuf>, Result<(), String>) {
+    let kept: Vec<PathBuf> = paths.into_iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).collect();
+    if kept.is_empty() {
+        return (kept, Err("pasted paths do not exist".to_string()));
+    }
+    let r = mouse::validate_payload(&kept, dest);
+    (kept, r)
+}
+
 pub enum Mode {
     Normal,
     Search,
@@ -1371,8 +1381,52 @@ impl App {
         }
     }
 
-    /// Bracketed paste (stub until drag and drop lands).
-    pub fn on_paste(&mut self, _text: String) {}
+    /// Bracketed paste. In Normal mode the text is parsed as paths and
+    /// treated as an external drop into the current folder; text-entry modes
+    /// get it as one sanitized line; other modes ignore it.
+    pub fn on_paste(&mut self, text: String) {
+        const PASTE_LINE_MAX: usize = 4096;
+        let line = |t: &str| -> String { t.chars().filter(|c| !c.is_control()).take(PASTE_LINE_MAX).collect() };
+        match &mut self.mode {
+            Mode::Normal => {}
+            Mode::Search => {
+                let room = PASTE_LINE_MAX.saturating_sub(self.filter.chars().count());
+                self.filter.extend(line(&text).chars().take(room));
+                self.refresh_cursor_and_preview();
+                return;
+            }
+            Mode::GotoPath(buf) | Mode::Prompt(_, buf) => {
+                let room = PASTE_LINE_MAX.saturating_sub(buf.text.chars().count());
+                let ins: String = line(&text).chars().take(room).collect();
+                let at = buf.byte_at(buf.cursor);
+                buf.text.insert_str(at, &ins);
+                buf.cursor += ins.chars().count();
+                return;
+            }
+            _ => return,
+        }
+        let paths = mouse::parse_paste(&text);
+        if paths.is_empty() {
+            self.set_error("paste contained no absolute paths".to_string());
+            return;
+        }
+        let dest = self.cwd.clone();
+        if paths.len() > 64 {
+            let tx = self.bg_tx.clone();
+            self.tasks_running += 1;
+            self.set_live(format!("checking {} items...", paths.len()));
+            std::thread::spawn(move || {
+                let (paths, result) = check_pasted(paths, &dest);
+                let _ = tx.send(BgMsg::DropChecked { paths, dest, result });
+            });
+        } else {
+            let (paths, result) = check_pasted(paths, &dest);
+            match result {
+                Ok(()) => self.mode = Mode::DropChoice { paths, dest },
+                Err(e) => self.set_error(e),
+            }
+        }
+    }
 
     /// Time until the loop must wake up even without input.
     pub fn next_deadline(&self, now: Instant) -> Duration {
@@ -3673,5 +3727,71 @@ mod mouse_tests {
         let area = Rect::new(0, 0, 80, 24);
         let r = crate::ui::menu::ghost_rect("\u{4e2d}\u{6587}", (5, 5), area);
         assert_eq!(r.width, 6);
+    }
+
+    #[test]
+    fn paste_in_normal_opens_drop_choice_into_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        let src = tempfile::tempdir().unwrap();
+        let f = src.path().join("my file.txt");
+        std::fs::write(&f, b"x").unwrap();
+        let uri = format!("file://{}", f.to_string_lossy().replace(' ', "%20"));
+        app.on_paste(format!("{uri}\n/definitely/not/here\n"));
+        match &app.mode {
+            Mode::DropChoice { paths, dest } => {
+                assert_eq!(paths, &vec![f]);
+                assert_eq!(dest, &dir.path().to_path_buf());
+            }
+            _ => panic!("expected DropChoice"),
+        }
+    }
+
+    #[test]
+    fn paste_of_nonexistent_paths_shows_status_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        app.on_paste("/definitely/not/here\n/nor/here".to_string());
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.status.is_some());
+    }
+
+    #[test]
+    fn paste_in_prompt_inserts_single_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        app.mode = Mode::Prompt(PromptKind::Mkdir, Input::from("ab".to_string()));
+        app.on_paste("x\ny\r\nz\u{7}\0w".to_string());
+        match &app.mode {
+            Mode::Prompt(_, i) => {
+                assert_eq!(i.text, "abxyzw");
+                assert_eq!(i.cursor, 6);
+            }
+            _ => panic!("expected Prompt"),
+        }
+        app.mode = Mode::GotoPath(Input::default());
+        app.on_paste("/a\n/b".to_string());
+        assert!(matches!(&app.mode, Mode::GotoPath(i) if i.text == "/a/b"));
+        app.mode = Mode::Search;
+        app.on_paste("foo\nbar".to_string());
+        assert_eq!(app.filter, "foobar");
+    }
+
+    #[test]
+    fn paste_of_10000_lines_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        let text: String = (0..10_000).map(|i| format!("/nope/{i}\n")).collect();
+        app.on_paste(text.clone());
+        assert!(matches!(app.mode, Mode::Normal));
+        app.mode = Mode::Prompt(PromptKind::Mkdir, Input::default());
+        app.on_paste(text);
+        match &app.mode {
+            Mode::Prompt(_, i) => assert!(i.text.chars().count() <= 4096),
+            _ => panic!(),
+        }
+        app.mode = Mode::Help;
+        app.on_paste("/x".to_string());
+        assert!(matches!(app.mode, Mode::Help));
     }
 }

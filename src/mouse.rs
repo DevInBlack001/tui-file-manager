@@ -125,6 +125,58 @@ pub fn validate_payload(paths: &[PathBuf], dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+const PASTE_MAX_BYTES: usize = 64 * 1024;
+const PASTE_MAX_PATHS: usize = 512;
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = |c: u8| (c as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse bracketed-paste text into absolute paths. Input is capped at 64 KiB
+/// and output at 512 paths. Lines split on \n, \r\n or NUL; `file://` URIs
+/// are percent-decoded (invalid sequences stay literal); relative paths are
+/// dropped. Existence is checked by the caller.
+pub fn parse_paste(text: &str) -> Vec<PathBuf> {
+    let mut end = text.len().min(PASTE_MAX_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = Vec::new();
+    for line in text[..end].split(['\n', '\r', '\0']) {
+        let line = line.trim();
+        let decoded;
+        let line = if let Some(rest) = line.strip_prefix("file://") {
+            let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+            decoded = percent_decode(rest);
+            decoded.as_str()
+        } else {
+            line
+        };
+        if line.starts_with('/') && !line.contains('\0') {
+            out.push(PathBuf::from(line));
+            if out.len() >= PASTE_MAX_PATHS {
+                break;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +271,47 @@ mod tests {
         std::fs::remove_file(&f).unwrap();
         let e = validate_payload(&[f], &a).unwrap_err();
         assert!(e.contains("no longer exists"), "{e}");
+    }
+
+    #[test]
+    fn uri_and_percent_decoding() {
+        assert_eq!(parse_paste("file:///home/u/my%20file.txt"), vec![PathBuf::from("/home/u/my file.txt")]);
+        assert_eq!(parse_paste("file:///a/100%/b%zz%4"), vec![PathBuf::from("/a/100%/b%zz%4")]);
+        assert_eq!(parse_paste("  /plain/path  "), vec![PathBuf::from("/plain/path")]);
+    }
+
+    #[test]
+    fn relative_paths_dropped() {
+        assert_eq!(parse_paste("rel/a\n./b\n~/c\n/abs"), vec![PathBuf::from("/abs")]);
+    }
+
+    #[test]
+    fn caps_at_512_paths() {
+        let text: String = (0..2000).map(|i| format!("/p/{i}\n")).collect();
+        assert_eq!(parse_paste(&text).len(), 512);
+    }
+
+    #[test]
+    fn caps_input_at_64kib() {
+        let line = format!("/{}\n", "x".repeat(199));
+        let text = line.repeat(1000);
+        let n = parse_paste(&text).len();
+        assert!(n == 65536 / 201 + 1, "{n}");
+        // Multibyte char straddling the cap must not panic.
+        let wide = format!("{}{}", "a".repeat(65535), "\u{4e2d}".repeat(10));
+        let _ = parse_paste(&wide);
+    }
+
+    #[test]
+    fn handles_crlf_and_nul_separators() {
+        let got = parse_paste("/a\r\n/b\0/c\0\0/d\n");
+        assert_eq!(got, ["/a", "/b", "/c", "/d"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn junk_binary_yields_empty() {
+        let junk: String = (1u8..=255).map(|b| b as char).filter(|c| *c != '/').collect();
+        assert!(parse_paste(&junk).is_empty());
+        assert!(parse_paste("").is_empty());
     }
 }
