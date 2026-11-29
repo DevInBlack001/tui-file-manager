@@ -76,6 +76,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
         let mut dirty = app.poll_preview();
         dirty |= app.poll_background();
         dirty |= app.expire_status();
+        dirty |= app.tick_drag();
         app.maybe_poll_job_status();
         app.maybe_poll_mounts();
         if dirty {

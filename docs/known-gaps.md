@@ -13,6 +13,10 @@ matches `Event::Key` and `Event::Resize` and ignores everything else, and
 in [build-plan.md](build-plan.md) was never implemented; the sidebar is
 reached by keyboard (`1` to `9`). Carried over from status.md.
 
+## Bookmark Reorder Is Not Persisted
+
+Dragging a custom bookmark in the sidebar reorders it in memory only; custom bookmarks come from `config.toml` and fim never writes that file, so the order resets on restart.
+
 ## No Byte Progress for rsync Copies
 
 fim's job panel shows no percentage for copies the daemon runs with rsync. The

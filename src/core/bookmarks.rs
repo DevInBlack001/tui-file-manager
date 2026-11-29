@@ -52,6 +52,20 @@ pub struct Bookmarks {
     pub disks: Vec<Bookmark>,
 }
 
+impl Bookmarks {
+    /// Move custom bookmark `from` so it ends up at index `to`. False (and
+    /// no change) for stale or equal indices.
+    pub fn move_custom(&mut self, from: usize, to: usize) -> bool {
+        let n = self.custom.len();
+        if from >= n || to >= n || from == to {
+            return false;
+        }
+        let item = self.custom.remove(from);
+        self.custom.insert(to, item);
+        true
+    }
+}
+
 // ---------------------------------------------------------------------------
 // build
 // ---------------------------------------------------------------------------
@@ -135,5 +149,40 @@ pub fn build(xdg: &XdgDirs, custom: &[CustomBookmark]) -> Bookmarks {
         custom: custom_bookmarks,
         devices: Vec::new(),
         disks: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bm(name: &str) -> Bookmark {
+        Bookmark { name: name.into(), path: PathBuf::from("/x"), exists: true, is_recents: false, icon: None, disk_percent: None }
+    }
+
+    fn with_custom(names: &[&str]) -> Bookmarks {
+        Bookmarks { sections: vec![], custom: names.iter().map(|n| bm(n)).collect(), devices: vec![], disks: vec![] }
+    }
+
+    fn names(b: &Bookmarks) -> Vec<&str> {
+        b.custom.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    #[test]
+    fn move_custom_reorders_forward_and_back() {
+        let mut b = with_custom(&["a", "b", "c"]);
+        assert!(b.move_custom(0, 2));
+        assert_eq!(names(&b), ["b", "c", "a"]);
+        assert!(b.move_custom(2, 0));
+        assert_eq!(names(&b), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn move_custom_ignores_stale_indices() {
+        let mut b = with_custom(&["a", "b"]);
+        assert!(!b.move_custom(0, 0));
+        assert!(!b.move_custom(5, 0));
+        assert!(!b.move_custom(0, 9));
+        assert_eq!(names(&b), ["a", "b"]);
     }
 }

@@ -135,6 +135,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if matches!(app.mode, Mode::ContextMenu { .. }) {
         menu::render_context_menu(frame, area, app, &mut hits);
     }
+    if matches!(app.mode, Mode::DropChoice { .. }) {
+        menu::render_drop_choice(frame, area, app, &mut hits);
+    }
+    menu::render_ghost(frame, area, app);
     app.hits = hits;
 }
 

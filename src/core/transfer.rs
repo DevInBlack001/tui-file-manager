@@ -133,6 +133,12 @@ impl TransferClient {
         Self { ftctl }
     }
 
+    /// A client with no ftctl, so tests never reach the real daemon.
+    #[cfg(test)]
+    pub fn unavailable() -> Self {
+        Self { ftctl: None }
+    }
+
     /// True when a usable ftctl binary was found.
     pub fn is_available(&self) -> bool {
         self.ftctl.is_some()

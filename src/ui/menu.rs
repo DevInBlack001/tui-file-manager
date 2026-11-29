@@ -7,8 +7,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
-use super::hit::{HitMap, Target};
+use super::hit::{HitMap, PopupBtn, Target};
 use crate::app::{App, MenuAction, Mode};
+use crate::mouse::{clip_label, ghost_label, sanitize_label, GHOST_MAX};
 
 /// Popup rect for `items` anchored at `at`, shifted so it stays inside `area`.
 pub fn popup_rect(items: &[MenuAction], at: (u16, u16), area: Rect) -> Rect {
@@ -46,4 +47,79 @@ pub fn render_context_menu(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
         frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), row);
         hits.push(row, Target::MenuItem(i));
     }
+}
+
+const DROP_W: u16 = 40;
+const DROP_H: u16 = 4;
+
+/// Copy/Move/Cancel popup, centered on `area` and clamped to it.
+pub fn drop_popup_rect(area: Rect) -> Rect {
+    let w = DROP_W.min(area.width);
+    let h = DROP_H.min(area.height);
+    Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
+}
+
+/// Ghost label box near the pointer, kept inside `area`.
+pub fn ghost_rect(label: &str, at: (u16, u16), area: Rect) -> Rect {
+    let w = (label.chars().count() as u16 + 2).min(area.width);
+    let x = at.0.saturating_add(2).min(area.right().saturating_sub(w)).max(area.x);
+    let y = at.1.saturating_add(1).min(area.bottom().saturating_sub(1)).max(area.y);
+    Rect::new(x, y, w, 1.min(area.height))
+}
+
+pub fn render_drop_choice(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {
+    let Mode::DropChoice { paths, dest } = &app.mode else { return };
+    let theme = &app.theme;
+    let popup = drop_popup_rect(area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Drop ")
+        .border_style(Style::default().fg(theme.accent))
+        .style(Style::default().bg(theme.bg_darker).fg(theme.fg));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let dest_name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dest.display().to_string());
+    let text = format!(" {} -> {}", ghost_label(paths), clip_label(&sanitize_label(&dest_name), GHOST_MAX));
+    frame.render_widget(Paragraph::new(Line::from(Span::styled(text, Style::default().fg(theme.fg_bright)))), Rect::new(inner.x, inner.y, inner.width, 1));
+    if inner.height < 2 {
+        return;
+    }
+    let row = inner.y + 1;
+    let mut x = inner.x;
+    let mut spans: Vec<Span> = Vec::new();
+    for (btn, label) in [(PopupBtn::Copy, " Copy (c) "), (PopupBtn::Move, " Move (m) "), (PopupBtn::Cancel, " Cancel (Esc) ")] {
+        let w = label.chars().count() as u16;
+        if x + w > inner.right() {
+            break;
+        }
+        let style = if app.hover == Some(Target::PopupButton(btn)) {
+            Style::default().fg(theme.fg_bright).bg(theme.hover_bg)
+        } else {
+            Style::default().fg(theme.accent).bg(theme.pill_bg)
+        };
+        spans.push(Span::styled(label, style));
+        spans.push(Span::raw(" "));
+        hits.push(Rect::new(x, row, w, 1), Target::PopupButton(btn));
+        x += w + 1;
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), Rect::new(inner.x, row, inner.width, 1));
+}
+
+/// The label that follows the pointer during a drag; plain text only.
+pub fn render_ghost(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(label) = app.ghost_label() else { return };
+    let r = ghost_rect(&label, app.mouse_pos, area);
+    if r.width == 0 || r.height == 0 {
+        return;
+    }
+    let theme = &app.theme;
+    frame.render_widget(Clear, r);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(format!(" {label} "), Style::default().fg(theme.fg_bright).bg(theme.selection_bg)))),
+        r,
+    );
 }

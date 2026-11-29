@@ -78,6 +78,21 @@ pub fn render_toolbar(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMa
         x += w + 1;
     }
     frame.render_widget(Paragraph::new(Line::from(spans)).style(base), area);
+    // Trash drop zone on the right edge, only while files are being dragged.
+    if matches!(app.drag, crate::mouse::DragState::Dragging { .. }) {
+        let label = " Trash ";
+        let w = text_width(label) as u16;
+        if x.saturating_add(w) <= end {
+            let rect = Rect::new(end - w, area.y, w, 1);
+            let style = if app.hover == Some(Target::TrashZone) {
+                Style::default().bg(theme.hover_bg).fg(theme.fg_bright)
+            } else {
+                Style::default().bg(theme.pill_bg).fg(theme.accent)
+            };
+            frame.render_widget(Paragraph::new(Line::from(Span::styled(label, style))), rect);
+            hits.push(rect, Target::TrashZone);
+        }
+    }
 }
 
 pub fn render_crumbs(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {

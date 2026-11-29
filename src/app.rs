@@ -23,8 +23,8 @@ use crate::fs::trash::{self, TrashError, TrashItem};
 use crate::fs::xdg::XdgDirs;
 use crate::preview::{PreviewContent, Previewer};
 use crate::theme::Theme;
-use crate::mouse::ClickTracker;
-use crate::ui::hit::{HitMap, Target, ToolbarBtn};
+use crate::mouse::{self, ClickTracker, DragState, DropDest};
+use crate::ui::hit::{HitMap, PopupBtn, Target, ToolbarBtn};
 
 // ---------------------------------------------------------------------------
 // Action - things app.rs cannot do itself because it does not own the
@@ -138,6 +138,8 @@ pub enum Mode {
     Trash { items: Vec<TrashItem>, selected: usize, marked: HashSet<usize> },
     /// Right-click menu anchored at screen cell `at`.
     ContextMenu { items: Vec<MenuAction>, selected: usize, at: (u16, u16) },
+    /// Copy/Move/Cancel choice after dropping `paths` onto folder `dest`.
+    DropChoice { paths: Vec<PathBuf>, dest: PathBuf },
 }
 
 /// One entry of the right-click context menu.
@@ -182,6 +184,8 @@ enum BgMsg {
     Mtp(HashSet<String>),
     Enqueued { ok_msg: String, is_move: bool, result: Result<String, TransferError> },
     Compressed { n: usize, name: String, result: OpResult },
+    /// Payload validation of a large drop finished.
+    DropChecked { paths: Vec<PathBuf>, dest: PathBuf, result: Result<(), String> },
 }
 
 /// How long a finished-action message stays in the status bar.
@@ -288,6 +292,11 @@ pub struct App {
     /// True while a drag or animation needs frame-rate redraws.
     pub animating: bool,
     pub clicks: ClickTracker,
+    pub drag: DragState,
+    /// Custom bookmark pressed (origin, index into `bookmarks.custom`).
+    bm_press: Option<((u16, u16), usize)>,
+    last_drag_draw: Instant,
+    drag_deferred: bool,
     /// Entry path of the pending first click; a double click must land on
     /// the same entry.
     click_path: Option<PathBuf>,
@@ -404,6 +413,10 @@ impl App {
             mouse_pos: (0, 0),
             animating: false,
             clicks: ClickTracker::default(),
+            drag: DragState::Idle,
+            bm_press: None,
+            last_drag_draw: Instant::now(),
+            drag_deferred: false,
             click_path: None,
             history: Vec::new(),
             forward: Vec::new(),
@@ -626,6 +639,17 @@ impl App {
                         Err(e) => self.set_error(describe_transfer_error(&e)),
                     }
                 }
+                BgMsg::DropChecked { paths, dest, result } => {
+                    self.tasks_running = self.tasks_running.saturating_sub(1);
+                    match result {
+                        Ok(()) if matches!(self.mode, Mode::Normal) => {
+                            self.mode = Mode::DropChoice { paths, dest };
+                            self.status = None;
+                        }
+                        Ok(()) => {}
+                        Err(e) => self.set_error(e),
+                    }
+                }
                 BgMsg::Compressed { n, name, result } => {
                     self.tasks_running = self.tasks_running.saturating_sub(1);
                     self.report_op(result, format!("compressed {n} item(s) into '{name}'"));
@@ -730,9 +754,21 @@ impl App {
     /// Mouse handling: hover bookkeeping, left-click actions, wheel. Marks
     /// the screen dirty only when something visible changed.
     pub fn on_mouse(&mut self, ev: MouseEvent) -> Action {
+        let prev_pos = self.mouse_pos;
         self.mouse_pos = (ev.column, ev.row);
+        // Any release ends the gesture before anything else happens.
+        let released = if matches!(ev.kind, MouseEventKind::Up(_)) { std::mem::take(&mut self.drag) } else { DragState::Idle };
+        self.bm_press = if matches!(ev.kind, MouseEventKind::Up(_)) { None } else { self.bm_press };
+        if released.is_active() {
+            self.finish_drag(released, ev);
+            return Action::None;
+        }
         if matches!(self.mode, Mode::ContextMenu { .. }) {
             self.menu_mouse(ev);
+            return Action::None;
+        }
+        if matches!(self.mode, Mode::DropChoice { .. }) {
+            self.drop_mouse(ev);
             return Action::None;
         }
         if !matches!(self.mode, Mode::Normal) {
@@ -762,12 +798,22 @@ impl App {
         }
 
         let target = self.hits.at(ev.column, ev.row);
+        if self.drag.is_active() {
+            if matches!(ev.kind, MouseEventKind::Drag(_) | MouseEventKind::Moved) {
+                self.drag_update(target, prev_pos);
+            }
+            return Action::None;
+        }
         if target != self.hover {
             self.hover = target;
             self.mark_dirty();
         }
         match ev.kind {
-            MouseEventKind::Down(MouseButton::Left) => self.click(target, ev),
+            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Moved => self.maybe_start_drag(),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.click(target, ev);
+                self.arm_drag(target, ev);
+            }
             MouseEventKind::Down(MouseButton::Right) => self.right_click(target, ev),
             MouseEventKind::ScrollDown => self.wheel(target, WHEEL_STEP),
             MouseEventKind::ScrollUp => self.wheel(target, -WHEEL_STEP),
@@ -799,6 +845,8 @@ impl App {
     fn overlay_rect(&self) -> Option<Rect> {
         match &self.mode {
             Mode::ContextMenu { items, at, .. } => Some(crate::ui::menu::popup_rect(items, *at, self.screen)),
+            Mode::DropChoice { .. } => Some(crate::ui::menu::drop_popup_rect(self.screen)),
+            Mode::Normal => self.ghost_label().map(|l| crate::ui::menu::ghost_rect(&l, self.mouse_pos, self.screen)),
             _ => None,
         }
     }
@@ -827,6 +875,286 @@ impl App {
         self.mode = Mode::ContextMenu { items, selected: 0, at: (ev.column, ev.row) };
         self.hover = None;
         self.mark_dirty();
+    }
+
+    // -----------------------------------------------------------------------
+    // Drag and drop
+    // -----------------------------------------------------------------------
+
+    /// Remember a plain left press that could turn into a drag.
+    fn arm_drag(&mut self, target: Option<Target>, ev: MouseEvent) {
+        self.drag = DragState::Idle;
+        self.bm_press = None;
+        if ev.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SHIFT) {
+            return;
+        }
+        let origin = (ev.column, ev.row);
+        match target {
+            Some(Target::Row(row)) if row < self.visible_entries().len() => self.drag = DragState::Pressed { origin, row },
+            Some(Target::SidebarItem(i)) => {
+                let start = self.bookmarks.sections.len();
+                if i >= start && i < start + self.bookmarks.custom.len() {
+                    self.bm_press = Some((origin, i - start));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Turn a press into a drag once the pointer has moved far enough.
+    fn maybe_start_drag(&mut self) {
+        let now = self.mouse_pos;
+        if let Some((origin, from)) = self.bm_press {
+            if mouse::drag_threshold_passed(origin, now) && from < self.bookmarks.custom.len() {
+                self.bm_press = None;
+                self.drag = DragState::Bookmark { from, hover: None };
+                self.hover = None;
+                self.mark_dirty();
+            }
+            return;
+        }
+        let DragState::Pressed { origin, row } = self.drag else { return };
+        if !mouse::drag_threshold_passed(origin, now) {
+            return;
+        }
+        let Some(path) = self.visible_entries().get(row).map(|e| e.path.clone()) else {
+            self.drag = DragState::Idle;
+            return;
+        };
+        let paths = if self.selected.contains(&path) {
+            let mut v: Vec<PathBuf> = self.selected.iter().cloned().collect();
+            v.sort();
+            v
+        } else {
+            self.selected.clear();
+            self.selected.insert(path.clone());
+            vec![path]
+        };
+        self.drag = DragState::Dragging { paths, hover: None };
+        self.hover = None;
+        self.mark_dirty();
+    }
+
+    /// Resolve what dropping `paths` on `target` would do: `Ok(Some)` is a
+    /// valid destination, `Ok(None)` is no target at all, `Err` explains why
+    /// the target refuses the drop. Cheap and lexical (runs on hover).
+    pub fn drop_dest(&self, target: Option<Target>, paths: &[PathBuf]) -> Result<Option<DropDest>, String> {
+        let dir = |p: PathBuf| -> Result<Option<DropDest>, String> {
+            if mouse::dest_inside_payload(paths, &p) {
+                Err("cannot drop a folder into itself".to_string())
+            } else {
+                Ok(Some(DropDest::Dir(p)))
+            }
+        };
+        match target {
+            Some(Target::Row(i)) => {
+                let Some(e) = self.visible_entries().get(i).map(|e| (e.is_dir, e.path.clone(), e.name.clone())) else { return Ok(None) };
+                if !e.0 {
+                    return Err(format!("not a folder: {}", mouse::clip_label(&mouse::sanitize_label(&e.2), mouse::GHOST_MAX)));
+                }
+                if paths.contains(&e.1) {
+                    return Err("cannot drop an item onto itself".to_string());
+                }
+                dir(e.1)
+            }
+            Some(Target::SidebarItem(i)) => {
+                let Some(bm) = self.flattened_bookmarks().get(i).map(|b| (b.is_recents, b.exists, b.path.clone())) else { return Ok(None) };
+                if bm.0 {
+                    return Err("Recents is not a folder".to_string());
+                }
+                if !bm.1 {
+                    return Err("that location does not exist".to_string());
+                }
+                dir(bm.2)
+            }
+            Some(Target::Crumb(i)) => {
+                if i < crate::ui::chrome::crumb_segments(&self.cwd).len() {
+                    dir(crate::ui::chrome::crumb_path(&self.cwd, i))
+                } else {
+                    Ok(None)
+                }
+            }
+            Some(Target::TrashZone) => Ok(Some(DropDest::Trash)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Ghost text for the active drag, if any.
+    pub fn ghost_label(&self) -> Option<String> {
+        match &self.drag {
+            DragState::Dragging { paths, .. } => Some(mouse::ghost_label(paths)),
+            DragState::Bookmark { from, .. } => self
+                .bookmarks
+                .custom
+                .get(*from)
+                .map(|b| mouse::clip_label(&mouse::sanitize_label(&b.name), mouse::GHOST_MAX)),
+            _ => None,
+        }
+    }
+
+    /// Pointer moved during a drag: refresh the hovered drop target and
+    /// redraw only when it, the ghost cell, or the state changed.
+    fn drag_update(&mut self, target: Option<Target>, prev_pos: (u16, u16)) {
+        let mut new_hover = None;
+        let mut bm_hover = None;
+        match &self.drag {
+            DragState::Dragging { paths, .. } => {
+                if matches!(self.drop_dest(target, paths), Ok(Some(_))) {
+                    new_hover = target;
+                }
+            }
+            DragState::Bookmark { .. } => {
+                if let Some(Target::SidebarItem(i)) = target {
+                    let start = self.bookmarks.sections.len();
+                    if i >= start && i < start + self.bookmarks.custom.len() {
+                        new_hover = target;
+                        bm_hover = Some(i - start);
+                    }
+                }
+            }
+            _ => return,
+        }
+        match &mut self.drag {
+            DragState::Dragging { hover, .. } => *hover = new_hover,
+            DragState::Bookmark { hover, .. } => *hover = bm_hover,
+            _ => {}
+        }
+        let changed = new_hover != self.hover || prev_pos != self.mouse_pos;
+        self.hover = new_hover;
+        if changed {
+            self.request_drag_redraw();
+        }
+    }
+
+    /// Drag redraws run at most about 60 times a second; a skipped one is
+    /// flushed by `tick_drag`.
+    fn request_drag_redraw(&mut self) {
+        if self.last_drag_draw.elapsed() >= Duration::from_millis(16) {
+            self.last_drag_draw = Instant::now();
+            self.drag_deferred = false;
+            self.mark_dirty();
+        } else {
+            self.drag_deferred = true;
+        }
+    }
+
+    /// Flush a throttled drag redraw once its interval has passed.
+    pub fn tick_drag(&mut self) -> bool {
+        if self.drag_deferred && self.last_drag_draw.elapsed() >= Duration::from_millis(16) {
+            self.drag_deferred = false;
+            self.last_drag_draw = Instant::now();
+            return true;
+        }
+        false
+    }
+
+    /// The button came up (state is already Idle): act on a left release.
+    fn finish_drag(&mut self, released: DragState, ev: MouseEvent) {
+        self.hover = None;
+        self.drag_deferred = false;
+        self.mark_dirty();
+        if !matches!(ev.kind, MouseEventKind::Up(MouseButton::Left)) {
+            return;
+        }
+        let target = self.hits.at(ev.column, ev.row);
+        match released {
+            DragState::Dragging { paths, .. } => self.drop_payload(paths, target),
+            DragState::Bookmark { from, .. } => {
+                let start = self.bookmarks.sections.len();
+                if let Some(Target::SidebarItem(i)) = target {
+                    if i >= start && self.bookmarks.move_custom(from, i - start) {
+                        self.sidebar_cursor = i;
+                        self.set_status("moved bookmark".to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn drop_payload(&mut self, paths: Vec<PathBuf>, target: Option<Target>) {
+        match self.drop_dest(target, &paths) {
+            Err(msg) => self.set_error(msg),
+            Ok(None) => {}
+            Ok(Some(DropDest::Trash)) => self.trash_paths(&paths),
+            Ok(Some(DropDest::Dir(dest))) => {
+                if paths.len() > 1000 {
+                    let tx = self.bg_tx.clone();
+                    self.tasks_running += 1;
+                    self.set_live(format!("checking {} items...", paths.len()));
+                    std::thread::spawn(move || {
+                        let result = mouse::validate_payload(&paths, &dest);
+                        let _ = tx.send(BgMsg::DropChecked { paths, dest, result });
+                    });
+                } else {
+                    match mouse::validate_payload(&paths, &dest) {
+                        Ok(()) => self.mode = Mode::DropChoice { paths, dest },
+                        Err(e) => self.set_error(e),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Run the popup choice. The payload is re-checked first because the
+    /// popup may have been open while files changed.
+    fn run_drop_choice(&mut self, choice: PopupBtn) {
+        let Mode::DropChoice { paths, dest } = std::mem::replace(&mut self.mode, Mode::Normal) else { return };
+        self.hover = None;
+        self.mark_dirty();
+        let (mode, is_move) = match choice {
+            PopupBtn::Cancel => return,
+            PopupBtn::Copy => ("copy", false),
+            PopupBtn::Move => ("move", true),
+        };
+        if is_move && paths.iter().all(|p| p.parent() == Some(dest.as_path())) {
+            self.set_error("already in that folder".to_string());
+            return;
+        }
+        if paths.len() <= 1000 {
+            if let Err(e) = mouse::validate_payload(&paths, &dest) {
+                self.set_error(e);
+                return;
+            }
+        }
+        let client = self.transfer.clone();
+        let n = paths.len();
+        self.spawn_enqueue(client, mode, paths, dest, format!("queued {mode} of {n} item(s)"), is_move);
+    }
+
+    fn handle_drop_key(&mut self, key: KeyEvent, paths: Vec<PathBuf>, dest: PathBuf) {
+        let choice = match key.code {
+            KeyCode::Esc => Some(PopupBtn::Cancel),
+            KeyCode::Char('c') => Some(PopupBtn::Copy),
+            KeyCode::Char('m') => Some(PopupBtn::Move),
+            _ => None,
+        };
+        self.mode = Mode::DropChoice { paths, dest };
+        if let Some(c) = choice {
+            self.run_drop_choice(c);
+        }
+    }
+
+    fn drop_mouse(&mut self, ev: MouseEvent) {
+        let target = self.hits.at(ev.column, ev.row);
+        let hover = target.filter(|t| matches!(t, Target::PopupButton(_)));
+        if hover != self.hover {
+            self.hover = hover;
+            self.mark_dirty();
+        }
+        if let MouseEventKind::Down(MouseButton::Left) = ev.kind {
+            match target {
+                Some(Target::PopupButton(b)) => self.run_drop_choice(b),
+                _ => {
+                    let inside = self.overlay_rect().is_some_and(|r| {
+                        ev.column >= r.x && ev.column < r.right() && ev.row >= r.y && ev.row < r.bottom()
+                    });
+                    if !inside {
+                        self.run_drop_choice(PopupBtn::Cancel);
+                    }
+                }
+            }
+        }
     }
 
     fn menu_mouse(&mut self, ev: MouseEvent) {
@@ -888,9 +1216,13 @@ impl App {
     }
 
     fn handle_menu_key(&mut self, key: KeyEvent, items: Vec<MenuAction>, selected: usize, at: (u16, u16)) {
-        let last = items.len().saturating_sub(1);
+        // Items past the popup's height are not drawn, so not selectable.
+        let visible = (crate::ui::menu::popup_rect(&items, at, self.screen).height.saturating_sub(2) as usize).min(items.len());
+        let last = visible.saturating_sub(1);
+        let selected = selected.min(last);
         let next = match key.code {
             KeyCode::Esc | KeyCode::Char('q') => return self.close_menu(),
+            KeyCode::Enter if visible == 0 => return self.close_menu(),
             KeyCode::Enter => {
                 self.mode = Mode::ContextMenu { items, selected, at };
                 return self.run_menu_item(None);
@@ -1018,7 +1350,7 @@ impl App {
 
     /// Time until the loop must wake up even without input.
     pub fn next_deadline(&self, now: Instant) -> Duration {
-        if self.animating {
+        if self.animating || self.drag_deferred {
             return Duration::from_millis(16);
         }
         // Results from worker threads arrive on channels that cannot wake
@@ -1062,12 +1394,25 @@ impl App {
 
     fn reload_listing(&mut self) {
         self.click_path = None;
+        self.close_stale_overlays();
         self.listing = crate::core::read_dir(&self.cwd, self.show_hidden, self.sort_key, self.sort_reverse);
         self.cursor = 0;
         self.selected.clear();
         self.tree_expanded = None;
         self.clamp_cursor();
         self.request_preview();
+    }
+
+    /// The entry list is about to change under an open context menu or a
+    /// pending press; both index into it, so drop them.
+    fn close_stale_overlays(&mut self) {
+        if matches!(self.mode, Mode::ContextMenu { .. }) {
+            self.mode = Mode::Normal;
+            self.hover = None;
+        }
+        if matches!(self.drag, DragState::Pressed { .. }) {
+            self.drag = DragState::Idle;
+        }
     }
 
     fn navigate_to(&mut self, path: PathBuf) {
@@ -1151,6 +1496,7 @@ impl App {
             entries,
             error: None,
         };
+        self.close_stale_overlays();
         self.viewing_recents = true;
         self.cursor = 0;
         self.selected.clear();
@@ -1386,11 +1732,15 @@ impl App {
 
     fn trash_selection(&mut self) {
         let paths = self.selection_or_cursor();
+        self.trash_paths(&paths);
+    }
+
+    fn trash_paths(&mut self, paths: &[PathBuf]) {
         if paths.is_empty() {
             return;
         }
         let mut errors = Vec::new();
-        for p in &paths {
+        for p in paths {
             match ops::trash(p) {
                 OpResult::Ok(_) => {}
                 OpResult::PermissionDenied => errors.push(format!("permission denied: {}", p.display())),
@@ -1773,6 +2123,20 @@ impl App {
             return Action::None;
         }
 
+        if self.drag.is_active() {
+            if key.code == KeyCode::Esc {
+                self.drag = DragState::Idle;
+                self.hover = None;
+                self.drag_deferred = false;
+                self.mark_dirty();
+            }
+            return Action::None;
+        }
+        if matches!(self.drag, DragState::Pressed { .. }) {
+            self.drag = DragState::Idle;
+        }
+        self.bm_press = None;
+
         let mode = std::mem::replace(&mut self.mode, Mode::Normal);
         match mode {
             Mode::Normal => return self.handle_normal_key(key),
@@ -1785,6 +2149,7 @@ impl App {
             Mode::OpenWithPicker { apps, selected } => self.handle_open_with_picker_key(key, apps, selected),
             Mode::Trash { items, selected, marked } => self.handle_trash_key(key, items, selected, marked),
             Mode::ContextMenu { items, selected, at } => self.handle_menu_key(key, items, selected, at),
+            Mode::DropChoice { paths, dest } => self.handle_drop_key(key, paths, dest),
         }
         Action::None
     }
@@ -2191,6 +2556,10 @@ mod mouse_tests {
     use super::*;
     use crate::ui::hit::{ScrollTarget, ToolbarBtn};
     use crossterm::event::{MouseButton, MouseEventKind};
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
 
     fn ev(kind: MouseEventKind, col: u16, row: u16, mods: KeyModifiers) -> MouseEvent {
         MouseEvent { kind, column: col, row, modifiers: mods }
@@ -2766,5 +3135,453 @@ mod mouse_tests {
         assert!(!app.overlay_over_preview());
         app.mode = Mode::ContextMenu { items, selected: 0, at: (45, 2) };
         assert!(app.overlay_over_preview());
+    }
+
+    // ----- drag and drop -----
+
+    fn drag_ev(col: u16, row: u16) -> MouseEvent {
+        ev(MouseEventKind::Drag(MouseButton::Left), col, row, KeyModifiers::NONE)
+    }
+
+    fn up(col: u16, row: u16) -> MouseEvent {
+        ev(MouseEventKind::Up(MouseButton::Left), col, row, KeyModifiers::NONE)
+    }
+
+    fn dnd_app(dir: &tempfile::TempDir) -> App {
+        let mut app = test_app(dir);
+        app.transfer = TransferClient::unavailable();
+        app.screen = Rect::new(0, 0, 80, 24);
+        app
+    }
+
+    /// Press a.txt (row 1) and drag far enough to start a drag.
+    fn start_drag_a(app: &mut App) {
+        app.on_mouse(press(3, 1));
+        app.on_mouse(drag_ev(4, 1));
+        assert!(matches!(app.drag, DragState::Pressed { .. }));
+        app.on_mouse(drag_ev(6, 1));
+        assert!(matches!(app.drag, DragState::Dragging { .. }));
+    }
+
+    #[test]
+    fn app_drag_starts_after_two_cells_with_row_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        app.on_mouse(press(3, 1));
+        assert!(matches!(app.drag, DragState::Pressed { row: 1, .. }));
+        start_drag_a(&mut app);
+        let DragState::Dragging { paths, .. } = &app.drag else { panic!() };
+        assert_eq!(paths, &vec![dir.path().join("a.txt")]);
+        assert!(app.selected.contains(&dir.path().join("a.txt")));
+    }
+
+    #[test]
+    fn drag_payload_is_whole_selection_when_row_is_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        app.selected.insert(dir.path().join("a.txt"));
+        app.selected.insert(dir.path().join("b.txt"));
+        start_drag_a(&mut app);
+        let DragState::Dragging { paths, .. } = &app.drag else { panic!() };
+        assert_eq!(paths.len(), 2);
+    }
+
+    #[test]
+    fn release_without_move_is_click() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        app.on_mouse(press(3, 2));
+        app.on_mouse(up(3, 2));
+        assert!(matches!(app.drag, DragState::Idle));
+        assert_eq!(app.cursor, 2);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.status.is_none());
+    }
+
+    #[test]
+    fn non_left_buttons_never_start_drags() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        app.on_mouse(ev(MouseEventKind::Down(MouseButton::Middle), 3, 1, KeyModifiers::NONE));
+        app.on_mouse(ev(MouseEventKind::Drag(MouseButton::Middle), 12, 1, KeyModifiers::NONE));
+        assert!(matches!(app.drag, DragState::Idle));
+        app.on_mouse(rclick(3, 1));
+        app.close_menu();
+        app.on_mouse(ev(MouseEventKind::Drag(MouseButton::Right), 12, 1, KeyModifiers::NONE));
+        assert!(matches!(app.drag, DragState::Idle));
+    }
+
+    #[test]
+    fn drop_on_dir_row_opens_choice_with_that_dest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        start_drag_a(&mut app);
+        app.on_mouse(drag_ev(3, 0));
+        assert_eq!(app.hover, Some(Target::Row(0)));
+        app.on_mouse(up(3, 0));
+        assert!(matches!(app.drag, DragState::Idle));
+        match &app.mode {
+            Mode::DropChoice { paths, dest } => {
+                assert_eq!(paths, &vec![dir.path().join("a.txt")]);
+                assert_eq!(dest, &dir.path().join("adir"));
+            }
+            _ => panic!("expected DropChoice"),
+        }
+    }
+
+    #[test]
+    fn cannot_drop_dir_onto_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        app.on_mouse(press(3, 0));
+        app.on_mouse(drag_ev(9, 0));
+        assert!(matches!(app.drag, DragState::Dragging { .. }));
+        assert_eq!(app.hover, None, "invalid target must not highlight");
+        app.on_mouse(up(9, 0));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+    }
+
+    #[test]
+    fn drop_on_non_dir_row_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        start_drag_a(&mut app);
+        app.on_mouse(drag_ev(3, 2));
+        assert_eq!(app.hover, None);
+        app.on_mouse(up(3, 2));
+        assert!(matches!(app.mode, Mode::Normal));
+        let st = app.status.as_ref().unwrap();
+        assert!(st.is_error && st.text.contains("not a folder"), "{}", st.text);
+    }
+
+    #[test]
+    fn esc_cancels_drag() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        start_drag_a(&mut app);
+        app.on_key(key(KeyCode::Char('q')));
+        assert!(!app.should_quit, "other keys are ignored mid-drag");
+        assert!(matches!(app.drag, DragState::Dragging { .. }));
+        app.on_key(key(KeyCode::Esc));
+        assert!(matches!(app.drag, DragState::Idle));
+        app.on_mouse(up(3, 0));
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn release_outside_screen_returns_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        start_drag_a(&mut app);
+        app.on_mouse(up(500, 500));
+        assert!(matches!(app.drag, DragState::Idle));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.hover, None);
+    }
+
+    #[test]
+    fn any_button_release_returns_idle_without_acting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        start_drag_a(&mut app);
+        app.on_mouse(ev(MouseEventKind::Up(MouseButton::Right), 3, 0, KeyModifiers::NONE));
+        assert!(matches!(app.drag, DragState::Idle));
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn stale_payload_refused_if_path_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        start_drag_a(&mut app);
+        std::fs::remove_file(dir.path().join("a.txt")).unwrap();
+        app.on_mouse(drag_ev(3, 0));
+        app.on_mouse(up(3, 0));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.tasks_running, 0);
+        let st = app.status.as_ref().unwrap();
+        assert!(st.is_error && st.text.contains("no longer exists"), "{}", st.text);
+    }
+
+    #[test]
+    fn payload_removed_while_popup_open_is_refused_on_confirm() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        app.mode = Mode::DropChoice { paths: vec![dir.path().join("a.txt")], dest: dir.path().join("adir") };
+        std::fs::remove_file(dir.path().join("a.txt")).unwrap();
+        app.on_key(key(KeyCode::Char('c')));
+        assert_eq!(app.tasks_running, 0);
+        assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+    }
+
+    fn sidebar_app(dir: &tempfile::TempDir) -> App {
+        let mut app = dnd_app(dir);
+        let mk = |n: &str, p: PathBuf| Bookmark { name: n.into(), path: p, exists: true, is_recents: false, icon: None, disk_percent: None };
+        app.bookmarks.custom = vec![
+            mk("one", dir.path().join("adir")),
+            mk("two", dir.path().join("adir").join("sub")),
+            mk("three", dir.path().to_path_buf()),
+        ];
+        let base = app.bookmarks.sections.len();
+        for k in 0..3 {
+            app.hits.push(Rect::new(30, 10 + k as u16, 15, 1), Target::SidebarItem(base + k));
+        }
+        let recents = app.bookmarks.sections.iter().position(|b| b.is_recents).unwrap();
+        app.hits.push(Rect::new(30, 20, 15, 1), Target::SidebarItem(recents));
+        app
+    }
+
+    #[test]
+    fn drop_on_sidebar_bookmark_opens_choice_and_recents_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = sidebar_app(&dir);
+        start_drag_a(&mut app);
+        app.on_mouse(drag_ev(31, 20));
+        assert_eq!(app.hover, None);
+        app.on_mouse(up(31, 20));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+
+        start_drag_a(&mut app);
+        app.on_mouse(drag_ev(31, 10));
+        assert!(app.hover.is_some());
+        app.on_mouse(up(31, 10));
+        assert!(matches!(&app.mode, Mode::DropChoice { dest, .. } if dest == &dir.path().join("adir")));
+    }
+
+    #[test]
+    fn drop_dir_into_its_descendant_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = sidebar_app(&dir);
+        std::fs::create_dir(dir.path().join("adir").join("sub")).unwrap();
+        app.on_mouse(press(3, 0));
+        app.on_mouse(drag_ev(8, 0));
+        assert!(matches!(app.drag, DragState::Dragging { .. }));
+        app.on_mouse(drag_ev(31, 11));
+        assert_eq!(app.hover, None);
+        app.on_mouse(up(31, 11));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+    }
+
+    #[test]
+    fn trash_zone_is_a_valid_target_only_while_dragging() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        app.hits.push(Rect::new(60, 0, 8, 1), Target::TrashZone);
+        let paths = vec![dir.path().join("a.txt")];
+        assert_eq!(app.drop_dest(Some(Target::TrashZone), &paths), Ok(Some(DropDest::Trash)));
+        start_drag_a(&mut app);
+        app.on_mouse(drag_ev(61, 0));
+        assert_eq!(app.hover, Some(Target::TrashZone));
+    }
+
+    #[test]
+    fn crumb_target_resolves_to_ancestor() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dnd_app(&dir);
+        let paths = vec![dir.path().join("a.txt")];
+        let n = crate::ui::chrome::crumb_segments(&app.cwd).len();
+        assert_eq!(
+            app.drop_dest(Some(Target::Crumb(n - 2)), &paths),
+            Ok(Some(DropDest::Dir(dir.path().parent().unwrap().to_path_buf())))
+        );
+        assert_eq!(app.drop_dest(Some(Target::Crumb(n + 5)), &paths), Ok(None));
+    }
+
+    #[test]
+    fn move_to_same_directory_is_refused_but_copy_is_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        app.mode = Mode::DropChoice { paths: vec![dir.path().join("a.txt")], dest: dir.path().to_path_buf() };
+        app.on_key(key(KeyCode::Char('m')));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.tasks_running, 0);
+        assert!(app.status.as_ref().is_some_and(|s| s.is_error));
+
+        app.mode = Mode::DropChoice { paths: vec![dir.path().join("a.txt")], dest: dir.path().join("adir") };
+        app.on_key(key(KeyCode::Char('m')));
+        assert_eq!(app.tasks_running, 1);
+    }
+
+    #[test]
+    fn drop_choice_keys_copy_move_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        let open = |app: &mut App| {
+            app.mode = Mode::DropChoice { paths: vec![dir.path().join("a.txt")], dest: dir.path().join("adir") };
+        };
+        open(&mut app);
+        app.on_key(key(KeyCode::Char('c')));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.tasks_running, 1);
+        open(&mut app);
+        app.on_key(key(KeyCode::Char('m')));
+        assert_eq!(app.tasks_running, 2);
+        open(&mut app);
+        app.on_key(key(KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.tasks_running, 2);
+        open(&mut app);
+        app.on_key(key(KeyCode::Char('z')));
+        assert!(matches!(app.mode, Mode::DropChoice { .. }), "unknown keys leave the popup open");
+    }
+
+    #[test]
+    fn drop_choice_popup_buttons_by_mouse() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        app.mode = Mode::DropChoice { paths: vec![dir.path().join("a.txt")], dest: dir.path().join("adir") };
+        let (_t, _) = draw_app(&mut app, 80, 24);
+        let rect = crate::ui::menu::drop_popup_rect(app.screen);
+        let find = |app: &App, b: PopupBtn| {
+            (rect.x..rect.right())
+                .flat_map(|x| (rect.y..rect.bottom()).map(move |y| (x, y)))
+                .find(|&(x, y)| app.hits.at(x, y) == Some(Target::PopupButton(b)))
+                .unwrap()
+        };
+        let cancel = find(&app, PopupBtn::Cancel);
+        app.on_mouse(press(cancel.0, cancel.1));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.tasks_running, 0);
+        app.mode = Mode::DropChoice { paths: vec![dir.path().join("a.txt")], dest: dir.path().join("adir") };
+        let (_t, _) = draw_app(&mut app, 80, 24);
+        let copy = find(&app, PopupBtn::Copy);
+        app.on_mouse(press(copy.0, copy.1));
+        assert_eq!(app.tasks_running, 1);
+        // A click outside the popup cancels.
+        app.mode = Mode::DropChoice { paths: vec![dir.path().join("a.txt")], dest: dir.path().join("adir") };
+        let (_t, _) = draw_app(&mut app, 80, 24);
+        app.on_mouse(press(0, 23));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.tasks_running, 1);
+    }
+
+    #[test]
+    fn drop_choice_and_ghost_overlay_intersect_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        app.preview_area = Rect::new(40, 0, 40, 20);
+        app.mode = Mode::DropChoice { paths: vec![dir.path().join("a.txt")], dest: dir.path().join("adir") };
+        assert!(app.overlay_over_preview());
+        app.preview_area = Rect::new(65, 0, 15, 20);
+        assert!(!app.overlay_over_preview());
+        app.mode = Mode::Normal;
+        app.preview_area = Rect::new(40, 0, 40, 20);
+        app.drag = DragState::Dragging { paths: vec![dir.path().join("a.txt")], hover: None };
+        app.mouse_pos = (2, 2);
+        assert!(!app.overlay_over_preview());
+        app.mouse_pos = (45, 2);
+        assert!(app.overlay_over_preview());
+    }
+
+    #[test]
+    fn popup_and_ghost_render_names_as_plain_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        let bad = dir.path().join("a\x1b[31mb\nc.txt");
+        app.mode = Mode::DropChoice { paths: vec![bad.clone()], dest: dir.path().join("adir") };
+        let (term, _) = draw_app(&mut app, 80, 24);
+        for c in term.backend().buffer().content() {
+            assert!(!c.symbol().chars().any(|ch| ch.is_control()), "{:?}", c.symbol());
+        }
+        app.mode = Mode::Normal;
+        app.drag = DragState::Dragging { paths: vec![bad], hover: None };
+        app.mouse_pos = (10, 5);
+        let (term, _) = draw_app(&mut app, 80, 24);
+        for c in term.backend().buffer().content() {
+            assert!(!c.symbol().chars().any(|ch| ch.is_control()), "{:?}", c.symbol());
+        }
+    }
+
+    #[test]
+    fn drag_hover_uses_theme_hover_bg_and_trash_zone_only_while_dragging() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = fresh_hits_app(&dir);
+        app.transfer = TransferClient::unavailable();
+        let (_t, _) = draw_app(&mut app, 100, 30);
+        assert!(!(0..100).any(|x| app.hits.at(x, 0) == Some(Target::TrashZone)));
+        let inner_row = (0..30).find(|&y| app.hits.at(40, y).is_some_and(|t| t == Target::Row(1))).unwrap();
+        app.on_mouse(press(40, inner_row));
+        app.on_mouse(drag_ev(46, inner_row));
+        let (term, _) = draw_app(&mut app, 100, 30);
+        let tz = (0..100).find(|&x| app.hits.at(x, 0) == Some(Target::TrashZone));
+        assert!(tz.is_some(), "trash zone appears while dragging");
+        let _ = term;
+        // Hover the folder row: highlighted with hover_bg.
+        let dir_row = (0..30).find(|&y| app.hits.at(40, y).is_some_and(|t| t == Target::Row(0))).unwrap();
+        app.on_mouse(drag_ev(40, dir_row));
+        let (term, _) = draw_app(&mut app, 100, 30);
+        assert_eq!(term.backend().buffer()[(40, dir_row)].bg, app.theme.hover_bg);
+    }
+
+    #[test]
+    fn reorder_custom_bookmark_moves_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = sidebar_app(&dir);
+        let base = app.bookmarks.sections.len();
+        app.on_mouse(press(31, 10));
+        app.on_mouse(drag_ev(31, 11));
+        assert!(matches!(app.drag, DragState::Idle), "one cell is below the threshold");
+        app.on_mouse(drag_ev(33, 11));
+        assert!(matches!(app.drag, DragState::Bookmark { from: 0, .. }));
+        app.on_mouse(drag_ev(33, 12));
+        assert_eq!(app.hover, Some(Target::SidebarItem(base + 2)));
+        app.on_mouse(up(33, 12));
+        let names: Vec<_> = app.bookmarks.custom.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(names, ["two", "three", "one"]);
+        assert!(matches!(app.drag, DragState::Idle));
+    }
+
+    #[test]
+    fn dragging_a_section_bookmark_does_not_reorder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = sidebar_app(&dir);
+        app.hits.push(Rect::new(30, 5, 15, 1), Target::SidebarItem(0));
+        app.on_mouse(press(31, 5));
+        app.on_mouse(drag_ev(35, 5));
+        assert!(matches!(app.drag, DragState::Idle));
+    }
+
+    #[test]
+    fn drag_motion_redraws_are_throttled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        start_drag_a(&mut app);
+        let mut dirty = 0;
+        for i in 0..2000u16 {
+            app.needs_redraw = false;
+            app.on_mouse(drag_ev(7 + (i % 40), 1 + (i % 3)));
+            if app.needs_redraw {
+                dirty += 1;
+            }
+        }
+        assert!(dirty < 100, "{dirty} redraws for 2000 motions");
+    }
+
+    #[test]
+    fn reload_listing_closes_context_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.on_mouse(rclick(3, 2));
+        assert!(matches!(app.mode, Mode::ContextMenu { .. }));
+        app.reload_listing();
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn menu_selection_is_clamped_to_visible_items_on_short_screens() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.on_mouse(rclick(3, 1));
+        app.screen = Rect::new(0, 0, 80, 5);
+        let n = menu_state(&app).0.len();
+        assert!(n > 3);
+        for _ in 0..20 {
+            app.on_key(key(KeyCode::Char('j')));
+        }
+        // 5 rows: popup height 5, inner 3 rows, last selectable index 2.
+        assert_eq!(menu_state(&app).1, 2);
     }
 }
