@@ -302,7 +302,7 @@ pub fn render_zfs_picker(frame: &mut Frame, area: Rect, app: &App, hits: &mut Hi
         hits.push(row, Target::PickerItem(i));
     }
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled("j/k move, Enter import, Esc cancel", Style::default().fg(theme.muted))))
+        Paragraph::new(Line::from(Span::styled("j/k move, Enter select, Esc cancel", Style::default().fg(theme.muted))))
             .alignment(ratatui::layout::Alignment::Center),
         Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
     );

@@ -76,3 +76,13 @@ directory preview renderers. See [testing.md](testing.md).
 - A pasted `file://host/path` URI with a non-local authority (anything other
   than empty or `localhost`) is dropped by `mouse::parse_paste`, since the path
   is not on this machine. A paste holding only such URIs does nothing.
+- Key events are dropped for 50 ms after a paste (a defence against a paste
+  that embeds the bracketed-paste end marker), so keys typed in that window
+  are lost.
+- The FileManager1 helper's `ShowItems` on a folder opens the folder itself,
+  because `fim <dir>` always opens a directory as the current folder; it cannot
+  yet focus a folder inside its parent. Files open their parent with the file
+  focused.
+- The helper does not limit how many terminals one caller can spawn across
+  separate calls (each call is capped at 16 URIs). Any process of the same user
+  on the session bus can call it.

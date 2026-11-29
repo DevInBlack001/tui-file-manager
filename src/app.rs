@@ -2013,7 +2013,9 @@ impl App {
 
     fn handle_zfs_import_confirm_key(&mut self, key: KeyEvent, pool: String, altroot: PathBuf) {
         match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.run_zfs_import(pool, altroot),
+            // Only an explicit y confirms: the picker's Enter just opened this
+            // popup, so a double Enter must not import without a real pause.
+            KeyCode::Char('y') | KeyCode::Char('Y') => self.run_zfs_import(pool, altroot),
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                 self.mode = Mode::Normal;
                 self.hover = None;
@@ -4998,6 +5000,18 @@ mod mouse_tests {
             app.on_key(key(k));
             assert!(matches!(app.mode, Mode::Normal));
         }
+        assert!(r.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn enter_does_not_confirm_zfs_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Arc::new(FakeRunner::ok(""));
+        let mut app = zfs_app(&dir, r.clone());
+        app.mode = Mode::ConfirmZfsImport { pool: "tank".into(), altroot: crate::core::zfs::default_altroot().unwrap() };
+        app.on_key(key(KeyCode::Enter));
+        app.on_key(key(KeyCode::Enter));
+        assert!(matches!(app.mode, Mode::ConfirmZfsImport { .. }));
         assert!(r.calls.lock().unwrap().is_empty());
     }
 
