@@ -94,7 +94,7 @@ Vec<String>)`.
 | `Prompt(PromptKind, Input)` | Rename, mkdir, touch, symlink target and name, open with, send remote, compress |
 | `ConfirmDelete(String)` | Permanent delete confirmation |
 | `ConfirmInstallEditor` | Offer `sudo pacman -S neovim` when `nvim` is missing |
-| `Help` | Help overlay, any key closes it |
+| `Help { page, scroll }` | Paged help overlay (Keys, Mouse, Popups & prompts, What's new); `Esc`, `q` or `?` closes it |
 | `OpenWithPicker { apps, selected }` | App list from `.desktop` files |
 | `Trash { items, selected, marked }` | Trash browser |
 | `ContextMenu { items, selected, at }` | Right-click menu anchored at a cell |
@@ -169,7 +169,10 @@ Pure rendering from `&App`. `mod.rs` is the `draw` entry point (toolbar,
 breadcrumb bar, three panes, scrollbars, pill status bar, help overlay, context
 menu, drop popups and the drag ghost, all coloured from `Theme`). `chrome.rs`
 holds the toolbar and breadcrumb pieces, `menu.rs` the context menu and popups,
-`hit.rs` the hit-map. `layout.rs` splits the area per `LayoutMode`.
+`hit.rs` the hit-map. `help.rs` holds the static help pages, lays them out in
+one or two balanced columns for the popup width and draws the tabs (recorded as
+`Target::HelpTab` hit regions), footer and scrollbar; a unit test scans
+`handle_normal_key` so a new key without a help entry fails. `layout.rs` splits the area per `LayoutMode`.
 `sidebar.rs`, `filelist.rs` (list, compact, detailed, grid, tree and columns
 views), `preview.rs` (content plus stats pane), `disks.rs` (usage bars),
 `statusbar.rs` and `prompt.rs` (inline input line inside the status bar row)

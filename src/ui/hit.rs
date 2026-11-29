@@ -50,6 +50,8 @@ pub enum Target {
     PickerItem(usize),
     Scrollbar(ScrollTarget),
     TrashZone,
+    /// A page tab in the help overlay header.
+    HelpTab(usize),
     ListBlank,
 }
 

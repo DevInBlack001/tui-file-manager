@@ -77,7 +77,7 @@ To remove fim (and optionally its config, state, and the `ftctl` plugin it insta
 
 ## Usage
 
-Run `fim` from any directory. Press `?` at any time for the full keybinding reference. `fim --version` prints the version; `fim --help` prints the flag summary.
+Run `fim` from any directory. Press `?` at any time for the in-app help, a paged overlay with four pages: **Keys**, **Mouse**, **Popups & prompts** (keys inside search, prompts, confirmations and pickers) and **What's new**. `Left`/`Right`, `h`/`l`, `Tab`/`Shift+Tab` or `1`-`4` switch pages (the page tabs are clickable), `j`/`k`, the arrows, `PageUp`/`PageDown` or the wheel scroll, and `Esc`, `q` or `?` close it. Other keys are ignored while it is open. `fim --version` prints the version; `fim --help` prints the flag summary.
 
 `fim <path>...` opens a folder, or a file's parent folder with that file focused. Plain paths and local `file://` URIs (percent-decoded) work; the first usable argument wins, and an unusable one is reported in the status bar while fim starts in the current directory.
 
@@ -103,6 +103,7 @@ Run `fim` from any directory. Press `?` at any time for the full keybinding refe
 | `o` | Open with `xdg-open` |
 | `O` | Open with: pick from installed apps that handle the file's type, or `/` for a custom command |
 | `R`, `F5` | Refresh listing and theme |
+| `?` | Open the paged help (`Esc`, `q` or `?` closes it) |
 | `Space` | Toggle selection |
 | `a` | Select all visible |
 | `Esc` | Clear selection |

@@ -153,7 +153,8 @@ pub enum Mode {
     /// `nvim` (fim's preferred default editor) is missing; ask before
     /// installing it via `sudo pacman -S neovim`.
     ConfirmInstallEditor,
-    Help,
+    /// Paged help overlay: current page and scroll offset within it.
+    Help { page: usize, scroll: usize },
     /// "Open with" app picker: applications discovered via `.desktop`
     /// `MimeType=` associations that claim to handle the focused file. `/`
     /// switches to the free-text `Prompt(OpenWith, _)` for a custom command.
@@ -894,6 +895,10 @@ impl App {
             self.finish_drag(released, ev);
             return Action::None;
         }
+        if let Mode::Help { page, scroll } = self.mode {
+            self.help_mouse(ev, page, scroll);
+            return Action::None;
+        }
         if matches!(self.mode, Mode::ContextMenu { .. }) {
             self.menu_mouse(ev);
             return Action::None;
@@ -1015,7 +1020,7 @@ impl App {
             Mode::ConfirmZfsExport { .. } => Some(crate::ui::menu::zfs_confirm_rect(self.screen)),
             Mode::ConfirmZfsImport { .. } => Some(crate::ui::menu::zfs_import_confirm_rect(self.screen)),
             Mode::ZfsImportPicker { pools, .. } => Some(crate::ui::menu::zfs_picker_rect(pools.len(), self.screen)),
-            Mode::Help => Some(crate::ui::help_rect(self.screen)),
+            Mode::Help { .. } => Some(crate::ui::help_rect(self.screen)),
             Mode::OpenWithPicker { .. } => Some(crate::ui::open_with_rect(self.screen)),
             Mode::Trash { .. } => Some(crate::ui::trash_rect(self.screen)),
             Mode::Normal if matches!(self.drag, DragState::Resize { .. }) => Some(self.screen),
@@ -2714,7 +2719,7 @@ impl App {
         let mode = std::mem::replace(&mut self.mode, Mode::Normal);
         match mode {
             Mode::Normal => return self.handle_normal_key(key),
-            Mode::Help => self.mode = Mode::Normal,
+            Mode::Help { page, scroll } => self.handle_help_key(key, page, scroll),
             Mode::Search => self.handle_search_key(key),
             Mode::GotoPath(buf) => self.handle_goto_key(key, buf),
             Mode::Prompt(kind, buf) => self.handle_prompt_key(key, kind, buf),
@@ -2801,7 +2806,7 @@ impl App {
             KeyCode::Char('T') => self.open_trash(),
             KeyCode::Char('Z') => self.begin_compress(),
             KeyCode::Char('X') => self.begin_extract(),
-            KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('?') => self.mode = Mode::Help { page: 0, scroll: 0 },
             KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
                 let idx = c.to_digit(10).unwrap() as usize - 1;
                 self.jump_to_bookmark(idx);
@@ -2896,6 +2901,74 @@ impl App {
                 self.mode = Mode::ConfirmDelete(buf);
             }
             _ => self.mode = Mode::ConfirmDelete(buf),
+        }
+    }
+
+    fn handle_help_key(&mut self, key: KeyEvent, page: usize, scroll: usize) {
+        let pages = crate::ui::help::PAGE_COUNT;
+        let max = crate::ui::help::max_scroll(page, self.screen);
+        let view = (crate::ui::help::viewport(self.screen).height as usize).saturating_sub(1).max(1);
+        let (mut page, mut scroll) = (page, scroll.min(max));
+        let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => {
+                self.hover = None;
+                self.mark_dirty();
+                return;
+            }
+            _ if ctrl_c => {
+                self.hover = None;
+                self.mark_dirty();
+                return;
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
+                page = (page + 1) % pages;
+                scroll = 0;
+            }
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
+                page = (page + pages - 1) % pages;
+                scroll = 0;
+            }
+            KeyCode::Char(c) if c.to_digit(10).is_some_and(|n| (1..=pages as u32).contains(&n)) => {
+                page = c.to_digit(10).unwrap() as usize - 1;
+                scroll = 0;
+            }
+            KeyCode::Down | KeyCode::Char('j') => scroll = (scroll + 1).min(max),
+            KeyCode::Up | KeyCode::Char('k') => scroll = scroll.saturating_sub(1),
+            KeyCode::PageDown => scroll = (scroll + view).min(max),
+            KeyCode::PageUp => scroll = scroll.saturating_sub(view),
+            KeyCode::Home => scroll = 0,
+            KeyCode::End => scroll = max,
+            _ => {}
+        }
+        self.mode = Mode::Help { page, scroll };
+        self.mark_dirty();
+    }
+
+    /// Mouse inside the help overlay: tab clicks switch pages, the wheel
+    /// scrolls; everything else is ignored (the popup is modal).
+    fn help_mouse(&mut self, ev: MouseEvent, page: usize, scroll: usize) {
+        let target = self.hits.at(ev.column, ev.row);
+        let hover = target.filter(|t| matches!(t, Target::HelpTab(_)));
+        if hover != self.hover {
+            self.hover = hover;
+            self.mark_dirty();
+        }
+        let max = crate::ui::help::max_scroll(page, self.screen);
+        match (ev.kind, target) {
+            (MouseEventKind::Down(MouseButton::Left), Some(Target::HelpTab(i))) => {
+                self.mode = Mode::Help { page: i.min(crate::ui::help::PAGE_COUNT - 1), scroll: 0 };
+                self.mark_dirty();
+            }
+            (MouseEventKind::ScrollDown, _) => {
+                self.mode = Mode::Help { page, scroll: (scroll.min(max) + WHEEL_STEP as usize).min(max) };
+                self.mark_dirty();
+            }
+            (MouseEventKind::ScrollUp, _) => {
+                self.mode = Mode::Help { page, scroll: scroll.min(max).saturating_sub(WHEEL_STEP as usize) };
+                self.mark_dirty();
+            }
+            _ => {}
         }
     }
 
@@ -3452,7 +3525,7 @@ mod mouse_tests {
     fn modal_overlay_ignores_click_and_hover() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app(&dir);
-        app.mode = Mode::Help;
+        app.mode = Mode::Help { page: 0, scroll: 0 };
         app.needs_redraw = false;
         app.on_mouse(ev(MouseEventKind::Moved, 3, 2, KeyModifiers::NONE));
         assert_eq!(app.hover, None);
@@ -3461,7 +3534,7 @@ mod mouse_tests {
         assert_eq!(app.cursor, 0);
         app.on_mouse(ev(MouseEventKind::ScrollDown, 3, 2, KeyModifiers::NONE));
         assert_eq!(app.cursor, 0);
-        assert!(matches!(app.mode, Mode::Help));
+        assert!(matches!(app.mode, Mode::Help { .. }));
     }
 
     #[test]
@@ -3949,7 +4022,7 @@ mod mouse_tests {
         let mut app = test_app(&dir);
         app.screen = Rect::new(0, 0, 100, 30);
         app.preview_area = Rect::new(50, 0, 50, 28);
-        app.mode = Mode::Help;
+        app.mode = Mode::Help { page: 0, scroll: 0 };
         assert!(app.overlay_over_preview());
         app.mode = Mode::OpenWithPicker { apps: vec![], selected: 0 };
         assert!(app.overlay_over_preview());
@@ -4470,11 +4543,11 @@ mod mouse_tests {
         let dest = dir.path().join("adir");
         // Not in Normal mode: live status clears, "drop cancelled" shown.
         app.set_live("checking 2000 items...".to_string());
-        app.mode = Mode::Help;
+        app.mode = Mode::Help { page: 0, scroll: 0 };
         app.bg_tx.send(BgMsg::DropChecked { paths: paths.clone(), dest: dest.clone(), result: Ok(()) }).unwrap();
         app.poll_background();
         assert!(app.status.as_ref().is_some_and(|s| s.text == "drop cancelled" && !s.live));
-        assert!(matches!(app.mode, Mode::Help));
+        assert!(matches!(app.mode, Mode::Help { .. }));
         // During a drag: no popup under the drag.
         app.mode = Mode::Normal;
         app.drag = DragState::Dragging { paths: paths.clone(), hover: None };
@@ -4555,9 +4628,9 @@ mod mouse_tests {
             Mode::Prompt(_, i) => assert!(i.text.chars().count() <= 4096),
             _ => panic!(),
         }
-        app.mode = Mode::Help;
+        app.mode = Mode::Help { page: 0, scroll: 0 };
         app.on_paste("/x".to_string());
-        assert!(matches!(app.mode, Mode::Help));
+        assert!(matches!(app.mode, Mode::Help { .. }));
     }
 
     #[test]
@@ -5072,5 +5145,149 @@ mod mouse_tests {
         assert_eq!(call[0], "import");
         assert_eq!(call[1], "-R");
         assert_eq!(call.last().unwrap(), "backup");
+    }
+
+    // ----- paged help -----
+    fn help_app(dir: &tempfile::TempDir) -> App {
+        let mut app = test_app(dir);
+        app.screen = Rect::new(0, 0, 100, 30);
+        app.mode = Mode::Help { page: 0, scroll: 0 };
+        app
+    }
+
+    fn help_state(app: &App) -> (usize, usize) {
+        match app.mode {
+            Mode::Help { page, scroll } => (page, scroll),
+            _ => panic!("help is not open"),
+        }
+    }
+
+    #[test]
+    fn help_closes_on_esc_q_and_question_mark_only() {
+        for close in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('?')] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = help_app(&dir);
+            app.on_key(key(close));
+            assert!(matches!(app.mode, Mode::Normal), "{close:?} must close help");
+            assert!(!app.should_quit, "q closes help, it does not quit");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = help_app(&dir);
+        for k in [KeyCode::Char('x'), KeyCode::Char('d'), KeyCode::Enter, KeyCode::Char(' '), KeyCode::F(5), KeyCode::Char('9')] {
+            app.on_key(key(k));
+            assert!(matches!(app.mode, Mode::Help { .. }), "{k:?} must not close help");
+        }
+    }
+
+    #[test]
+    fn help_page_switching_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = help_app(&dir);
+        app.on_key(key(KeyCode::Right));
+        assert_eq!(help_state(&app).0, 1);
+        app.on_key(key(KeyCode::Char('l')));
+        assert_eq!(help_state(&app).0, 2);
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(help_state(&app).0, 3);
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(help_state(&app).0, 0, "Tab wraps");
+        app.on_key(key(KeyCode::BackTab));
+        assert_eq!(help_state(&app).0, 3);
+        app.on_key(key(KeyCode::Left));
+        app.on_key(key(KeyCode::Char('h')));
+        assert_eq!(help_state(&app).0, 1);
+        for (c, want) in [('1', 0), ('2', 1), ('3', 2), ('4', 3)] {
+            app.on_key(key(KeyCode::Char(c)));
+            assert_eq!(help_state(&app).0, want);
+        }
+        app.on_key(key(KeyCode::Char('5')));
+        assert_eq!(help_state(&app).0, 3, "5 is not a page");
+    }
+
+    #[test]
+    fn help_scroll_clamps_and_resets_on_page_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = help_app(&dir);
+        app.screen = Rect::new(0, 0, 40, 14);
+        let max = crate::ui::help::max_scroll(0, app.screen);
+        assert!(max > 0, "page 1 is taller than a 40x14 popup");
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(help_state(&app).1, 0);
+        for _ in 0..500 {
+            app.on_key(key(KeyCode::Char('j')));
+        }
+        assert_eq!(help_state(&app).1, max);
+        app.on_key(key(KeyCode::PageUp));
+        assert!(help_state(&app).1 < max);
+        for _ in 0..50 {
+            app.on_key(key(KeyCode::PageDown));
+        }
+        assert_eq!(help_state(&app).1, max);
+        for _ in 0..500 {
+            app.on_key(key(KeyCode::Char('k')));
+        }
+        assert_eq!(help_state(&app).1, 0);
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Right));
+        assert_eq!(help_state(&app), (1, 0));
+    }
+
+    #[test]
+    fn help_survives_tiny_terminals_on_every_page() {
+        for (w, h) in [(80u16, 24u16), (40, 14), (20, 6), (10, 3), (3, 2), (1, 1)] {
+            for page in 0..crate::ui::help::PAGE_COUNT {
+                for scroll in [0usize, 5, 10_000] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let mut app = help_app(&dir);
+                    app.mode = Mode::Help { page, scroll };
+                    let _ = draw_app(&mut app, w, h);
+                    let area = Rect::new(0, 0, w, h);
+                    assert!(crate::ui::help::max_scroll(page, area) < 10_000);
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = help_app(&dir);
+        app.screen = Rect::new(0, 0, 20, 6);
+        for _ in 0..400 {
+            app.on_key(key(KeyCode::Char('j')));
+        }
+        assert_eq!(help_state(&app).1, crate::ui::help::max_scroll(0, app.screen));
+    }
+
+    #[test]
+    fn clicking_a_help_tab_switches_page_and_outside_click_keeps_help() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = help_app(&dir);
+        let _ = draw_app(&mut app, 100, 30);
+        for want in 0..crate::ui::help::PAGE_COUNT {
+            let r = app.hits.rect_of(Target::HelpTab(want)).expect("tab recorded");
+            app.on_mouse(press(r.x, r.y));
+            assert_eq!(help_state(&app).0, want);
+            let _ = draw_app(&mut app, 100, 30);
+        }
+        app.on_mouse(press(0, 0));
+        assert!(matches!(app.mode, Mode::Help { .. }), "modal: outside click keeps help open");
+    }
+
+    #[test]
+    fn help_wheel_scrolls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = help_app(&dir);
+        app.screen = Rect::new(0, 0, 40, 14);
+        app.on_mouse(ev(MouseEventKind::ScrollDown, 20, 7, KeyModifiers::NONE));
+        assert!(help_state(&app).1 > 0);
+        app.on_mouse(ev(MouseEventKind::ScrollUp, 20, 7, KeyModifiers::NONE));
+        assert_eq!(help_state(&app).1, 0);
+        app.on_mouse(ev(MouseEventKind::ScrollUp, 20, 7, KeyModifiers::NONE));
+        assert_eq!(help_state(&app).1, 0);
+    }
+
+    #[test]
+    fn question_mark_opens_help_on_page_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.on_key(key(KeyCode::Char('?')));
+        assert_eq!(help_state(&app), (0, 0));
     }
 }

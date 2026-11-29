@@ -21,7 +21,7 @@ fn mode_label(app: &App) -> &'static str {
         Mode::GotoPath(_) => "GOTO",
         Mode::Prompt(..) => "INPUT",
         Mode::ConfirmDelete(_) | Mode::ConfirmInstallEditor => "CONFIRM",
-        Mode::Help => "HELP",
+        Mode::Help { .. } => "HELP",
         Mode::OpenWithPicker { .. } => "OPEN WITH",
         Mode::Trash { .. } => "TRASH",
         Mode::ContextMenu { .. } => "MENU",

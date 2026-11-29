@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Help pages for the mouse, for the popups and prompts (search, text prompts, delete confirmation, Open with, Trash, context menu, drop popup, ZFS export and import) and a What's new page for the current version.
+- `X` (extract) and the other keys that were missing or described wrongly (`Ctrl+0`, `=`, `F5`, `Backspace`, `1`-`9`, `b`, `E`, `I`) are in the help, and a unit test reads `handle_normal_key` so a new key without a help entry fails the build.
+- Clickable help page tabs, a scrollbar, key cap styling and two balanced columns on wide terminals.
+
+### Changed
+
+- The help overlay is paged and no longer closes on any key. `Esc`, `q`, `?` or `Ctrl+C` close it; `Left`/`Right`, `h`/`l`, `Tab`/`Shift+Tab` and `1`-`4` switch pages; `j`/`k`, the arrows, `PageUp`/`PageDown`, `Home`/`End` and the wheel scroll. Other keys are ignored.
+- Corrected help text: `l`/`Enter` on a file only shows a note, `Z` and `X` list the formats they handle.
+
 ## [0.6.0] - 2026-11-29
 
 ### Added

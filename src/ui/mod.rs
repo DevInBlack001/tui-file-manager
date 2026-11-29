@@ -5,6 +5,7 @@ pub mod ansi;
 pub mod chrome;
 pub mod disks;
 pub mod filelist;
+pub mod help;
 pub mod hit;
 pub mod layout;
 pub mod menu;
@@ -20,78 +21,8 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{App, Mode};
-use crate::theme::Theme;
 
-struct HelpSection {
-    title: &'static str,
-    keys: &'static [(&'static str, &'static str)],
-}
-
-const HELP_SECTIONS: &[HelpSection] = &[
-    HelpSection {
-        title: "Navigation",
-        keys: &[
-            ("j/k, arrows", "move cursor"),
-            ("l, Enter", "open directory"),
-            ("h, Backspace", "parent directory"),
-            ("~", "go home"),
-            ("g", "goto path (/ and ~ work)"),
-            ("1-9", "jump to sidebar bookmark"),
-            ("b", "focus sidebar (j/k move, Enter/l select, Esc/h cancel)"),
-            ("E", "eject device (ZFS: export)"),
-            ("I", "import ZFS pool (sidebar)"),
-            ("/", "search / filter"),
-        ],
-    },
-    HelpSection {
-        title: "View",
-        keys: &[
-            (".", "toggle hidden files"),
-            ("s / S", "cycle sort key / reverse"),
-            ("Tab", "cycle layout (sidebar left/right/top, hidden, disks panel)"),
-            ("v", "cycle view (list/compact/detailed/grid/tree/columns)"),
-            ("z", "tree view: peek/collapse focused directory"),
-            ("+ / -, Ctrl+wheel", "bigger / smaller items (Ctrl+0 resets; this session only)"),
-            ("R, F5", "refresh listing + theme"),
-            ("?", "toggle this help"),
-        ],
-    },
-    HelpSection {
-        title: "Open",
-        keys: &[
-            ("e", "nvim, offers to install"),
-            ("o", "open with xdg-open"),
-            ("O", "open with (picks from installed apps, or type a command)"),
-        ],
-    },
-    HelpSection {
-        title: "Selection & Clipboard",
-        keys: &[
-            ("Space", "toggle selection"),
-            ("a", "select all visible"),
-            ("Esc", "clear selection"),
-            ("c / x / p", "copy / cut / paste"),
-            ("u", "send to a remote host over SSH (user@host:/path)"),
-            ("P", "show clipboard"),
-        ],
-    },
-    HelpSection {
-        title: "File Operations",
-        keys: &[
-            ("r", "rename"),
-            ("n / t", "new directory / new file"),
-            ("L", "new symlink"),
-            ("d", "trash"),
-            ("D", "permanent delete (confirm)"),
-            ("Z", "compress selection (.tar.gz default; .zip .tar .tar.xz .tar.zst by extension)"),
-            ("T", "browse trash (Space mark, Enter/r restore)"),
-        ],
-    },
-    HelpSection {
-        title: "General",
-        keys: &[("q, Ctrl+C", "quit")],
-    },
-];
+pub use help::help_rect;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
@@ -134,8 +65,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         );
     }
 
-    if matches!(app.mode, Mode::Help) {
-        render_help(frame, area, app);
+    if let Mode::Help { page, scroll } = app.mode {
+        help::render(frame, area, app, page, scroll, &mut hits);
     }
     if let Mode::OpenWithPicker { apps, selected } = &app.mode {
         render_open_with_picker(frame, area, app, apps, *selected);
@@ -275,80 +206,6 @@ fn render_trash(
     );
 }
 
-fn render_help(frame: &mut Frame, area: Rect, app: &App) {
-    let theme = &app.theme;
-    let popup = help_rect(area);
-
-    frame.render_widget(Clear, popup);
-    let block = Block::default()
-        .title(" Help ")
-        .title_alignment(ratatui::layout::Alignment::Center)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.accent))
-        .style(Style::default().bg(theme.bg_darker).fg(theme.fg));
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
-
-    // Two columns, sections stacked top-to-bottom in each, so related keys
-    // read as a group instead of one long undifferentiated list.
-    let [left_area, gap, right_area] = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Fill(1), Constraint::Length(2), Constraint::Fill(1)])
-        .areas(inner);
-    let _ = gap;
-
-    let mid = HELP_SECTIONS.len().div_ceil(2);
-    let (left_sections, right_sections) = HELP_SECTIONS.split_at(mid);
-
-    frame.render_widget(help_column(left_sections, theme), left_area);
-    frame.render_widget(help_column(right_sections, theme), right_area);
-
-    let footer = centered_rect_within(popup, popup.height.saturating_sub(2));
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            "press any key to close",
-            Style::default().fg(theme.muted),
-        )))
-        .alignment(ratatui::layout::Alignment::Center),
-        footer,
-    );
-}
-
-fn help_column<'a>(sections: &'a [HelpSection], theme: &Theme) -> Paragraph<'a> {
-    let mut lines: Vec<Line> = Vec::new();
-    for (i, section) in sections.iter().enumerate() {
-        if i > 0 {
-            lines.push(Line::from(""));
-        }
-        lines.push(Line::from(Span::styled(
-            section.title,
-            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(Span::styled(
-            "\u{2500}".repeat(section.title.len().max(8)),
-            Style::default().fg(theme.muted),
-        )));
-        for (key, desc) in section.keys {
-            lines.push(Line::from(vec![
-                Span::styled(format!("{key:<16}"), Style::default().fg(theme.green)),
-                Span::styled(*desc, Style::default().fg(theme.fg)),
-            ]));
-        }
-    }
-    Paragraph::new(lines)
-}
-
-/// A single-row Rect, horizontally centered and pinned to the given row
-/// within `area` - used for the popup's footer hint line.
-fn centered_rect_within(area: Rect, row_from_top: u16) -> Rect {
-    Rect {
-        x: area.x,
-        y: area.y + row_from_top.min(area.height.saturating_sub(1)),
-        width: area.width,
-        height: 1,
-    }
-}
-
 /// Popup rects shared by the renderers and App::overlay_rect.
 pub fn open_with_rect(area: Rect) -> Rect {
     centered_rect(60, 60, area)
@@ -356,10 +213,6 @@ pub fn open_with_rect(area: Rect) -> Rect {
 
 pub fn trash_rect(area: Rect) -> Rect {
     centered_rect(85, 75, area)
-}
-
-pub fn help_rect(area: Rect) -> Rect {
-    centered_rect(80, 70, area)
 }
 
 fn centered_rect(pct_x: u16, pct_y: u16, area: Rect) -> Rect {
