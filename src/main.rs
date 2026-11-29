@@ -26,6 +26,9 @@ use app::{Action, App};
 /// unrecognized APC sequence as a no-op.
 const KITTY_CLEAR_ALL: &[u8] = b"\x1b_Ga=d\x1b\\";
 
+/// Longest the loop keeps handling queued events before it draws.
+const DRAIN_BUDGET: Duration = Duration::from_millis(8);
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
@@ -96,6 +99,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
         // Handle the first event, then drain whatever else is already
         // queued. Only the newest pointer move/drag is kept so a burst of
         // motion costs one redraw.
+        let turn_start = Instant::now();
         let mut pending = Some(event::read()?);
         let mut last_motion: Option<Event> = None;
         while let Some(ev) = pending.take() {
@@ -112,7 +116,10 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
                     return finish(graphics_shown);
                 }
             }
-            if event::poll(Duration::ZERO)? {
+            // Bound the work per turn: a flood (an unbracketed paste, a
+            // stuck key) must not starve drawing. Leftover events stay
+            // queued for the next turn, which draws first.
+            if turn_start.elapsed() < DRAIN_BUDGET && event::poll(Duration::ZERO)? {
                 pending = Some(event::read()?);
             }
         }
