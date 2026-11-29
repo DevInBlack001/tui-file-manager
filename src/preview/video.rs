@@ -54,9 +54,16 @@ pub fn render(
         }
     };
 
-    let random_hex = random_hex8();
-    let thumb_name = format!("fim-thumb-{}.png", random_hex);
-    let thumb_path = std::path::PathBuf::from(&runtime_dir).join(&thumb_name);
+    // The name is created exclusively (O_EXCL, mode 0600): a predictable or
+    // pre-planted name can never be reused or followed.
+    let thumb_path = match create_thumb_file(std::path::Path::new(&runtime_dir)) {
+        Ok(p) => p,
+        Err(e) => {
+            return crate::preview::PreviewContent::Unavailable(format!(
+                "cannot create video thumbnail file: {e}"
+            ));
+        }
+    };
 
     // The guard removes the temp file when it is dropped, regardless of how
     // we exit this function.
@@ -82,7 +89,7 @@ pub fn render(
 
     // Verify the output file was created (ffmpegthumbnailer returns 0 on some
     // errors without writing anything).
-    if !thumb_path.exists() {
+    if std::fs::metadata(&thumb_path).map(|m| m.len() == 0).unwrap_or(true) {
         return crate::preview::PreviewContent::Unavailable(
             "ffmpegthumbnailer did not produce a thumbnail (unsupported format?)".to_owned(),
         );
@@ -141,21 +148,42 @@ fn wait_with_timeout(child: &mut std::process::Child, timeout: std::time::Durati
     }
 }
 
-/// Generate 8 pseudorandom hex characters derived from system time nanoseconds.
-/// This is not cryptographically random, but is sufficient for a temp-file name
-/// that lives only for the duration of this function call.
-fn random_hex8() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    // Mix in the thread ID's low bits for extra uniqueness when multiple
-    // preview threads might run concurrently in future.
-    let mixed = nanos ^ (std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u32)
-        .unwrap_or(1));
-    format!("{:08x}", mixed)
+/// 16 hex characters from the kernel's random source.
+fn random_hex16() -> String {
+    let mut buf = [0u8; 8];
+    // getrandom(2) with flags 0 never blocks once the kernel is seeded.
+    let n = unsafe { libc::getrandom(buf.as_mut_ptr().cast(), buf.len(), 0) };
+    if n != buf.len() as isize {
+        // Fall back to clock and pid; O_EXCL below still guards collisions.
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
+        buf = (t ^ ((std::process::id() as u64) << 32)).to_le_bytes();
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Create a fresh `fim-thumb-<random>.png` in `dir` with O_EXCL and mode
+/// 0600, retrying on a name collision.
+fn create_thumb_file(dir: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut last = None;
+    for _ in 0..16 {
+        let path = dir.join(format!("fim-thumb-{}.png", random_hex16()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no free thumbnail name")))
 }
 
 /// RAII guard that removes a temp file when dropped.
@@ -176,3 +204,33 @@ impl Drop for TempFileGuard {
         let _ = std::fs::remove_file(&self.path);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn thumb_names_are_exclusive_private_and_unpredictable() {
+        let d = tempfile::tempdir().unwrap();
+        let a = create_thumb_file(d.path()).unwrap();
+        let b = create_thumb_file(d.path()).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_ne!(random_hex16(), random_hex16());
+    }
+
+    #[test]
+    fn planted_symlink_name_is_never_followed() {
+        let d = tempfile::tempdir().unwrap();
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        // Whatever name is chosen, O_EXCL refuses an existing symlink.
+        let p = d.path().join("fim-thumb-planted.png");
+        std::os::unix::fs::symlink(&victim, &p).unwrap();
+        let r = std::fs::OpenOptions::new().write(true).create_new(true).open(&p);
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+    }
+}
+

@@ -37,7 +37,7 @@ pub fn crumb_segments(path: &Path) -> Vec<String> {
     path.components()
         .filter_map(|c| match c {
             Component::RootDir => Some("/".to_string()),
-            Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+            Component::Normal(n) => Some(crate::sanitize::sanitize_display(&n.to_string_lossy())),
             _ => None,
         })
         .collect()

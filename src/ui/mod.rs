@@ -151,11 +151,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if matches!(app.mode, Mode::ConfirmZfsExport { .. }) {
         menu::render_zfs_confirm(frame, area, app, &mut hits);
     }
+    if matches!(app.mode, Mode::ConfirmZfsImport { .. }) {
+        menu::render_zfs_import_confirm(frame, area, app, &mut hits);
+    }
     if matches!(app.mode, Mode::ZfsImportPicker { .. }) {
         menu::render_zfs_picker(frame, area, app, &mut hits);
     }
     menu::render_ghost(frame, area, app);
     app.hits = hits;
+    // Final safety net for any string that slipped past the source-level
+    // sanitizing: no control character may reach the terminal.
+    crate::sanitize::sanitize_buffer(frame.buffer_mut());
 }
 
 fn render_open_with_picker(frame: &mut Frame, area: Rect, app: &App, apps: &[crate::fs::desktop_apps::DesktopApp], selected: usize) {

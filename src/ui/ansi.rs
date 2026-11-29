@@ -32,7 +32,7 @@ pub fn parse_line(input: &str) -> Line<'static> {
                     let mut params = String::new();
                     let mut final_byte = None;
                     for c2 in chars.by_ref() {
-                        if c2.is_ascii_alphabetic() || c2 == '@' || c2 == '~' {
+                        if crate::sanitize::is_csi_final(c2) {
                             final_byte = Some(c2);
                             break;
                         }
@@ -68,7 +68,11 @@ pub fn parse_line(input: &str) -> Line<'static> {
         }
         // Drop other C0 control characters (e.g. \r) that would otherwise
         // confuse ratatui's rendering; keep \t and printable text.
-        if c.is_control() && c != '\t' {
+        if c == '\t' {
+            current.push_str("    ");
+            continue;
+        }
+        if crate::sanitize::is_unsafe_char(c) {
             continue;
         }
         current.push(c);

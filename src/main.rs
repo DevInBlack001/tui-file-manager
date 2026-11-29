@@ -4,6 +4,7 @@ pub mod core;
 pub mod fs;
 pub mod mouse;
 pub mod preview;
+pub mod sanitize;
 pub mod theme;
 pub mod ui;
 
@@ -74,6 +75,9 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
     // frame - only when the focused entry or the pane's on-screen position
     // actually changes.
     let mut graphics_shown: Option<(PathBuf, Rect)> = None;
+    // When the last bracketed paste was handled; key events right after it
+    // are dropped (see `key_blocked_after_paste`).
+    let mut last_paste: Option<Instant> = None;
 
     loop {
         let mut dirty = app.poll_preview();
@@ -103,6 +107,16 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
         let mut last_motion: Option<Event> = None;
         while let Some(ev) = pending.take() {
             let is_motion = matches!(&ev, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)));
+            if matches!(ev, Event::Paste(_)) {
+                last_paste = Some(Instant::now());
+            } else if matches!(ev, Event::Key(_)) && key_blocked_after_paste(last_paste, Instant::now()) {
+                // A paste that embeds ESC[201~ ends early and the rest of
+                // the text arrives as key events; they are never run.
+                if turn_start.elapsed() < DRAIN_BUDGET && event::poll(Duration::ZERO)? {
+                    pending = Some(event::read()?);
+                }
+                continue;
+            }
             if is_motion {
                 last_motion = Some(ev);
             } else {
@@ -135,6 +149,16 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
     finish(graphics_shown)
 }
 
+/// Key events are ignored for this long after a bracketed paste.
+const PASTE_KEY_QUIET: Duration = Duration::from_millis(50);
+
+/// True when a key event at `now` falls inside the quiet window after the
+/// last paste. crossterm ends a paste at the first ESC[201~ it sees, so text
+/// after an embedded terminator would otherwise be parsed as typed keys.
+fn key_blocked_after_paste(last_paste: Option<Instant>, now: Instant) -> bool {
+    last_paste.is_some_and(|t| now.saturating_duration_since(t) < PASTE_KEY_QUIET)
+}
+
 /// One frame: an image that is going away is cleared BEFORE ratatui draws,
 /// so a popup drawn over the old image area lands on blanked cells and is
 /// not erased afterwards. New images are blitted after the draw.
@@ -150,7 +174,23 @@ fn draw_frame(
         }
     }
     terminal.draw(|frame| ui::draw(frame, app))?;
+    // The layout (Tab, the toolbar Layout button, a resize) may have moved
+    // the preview pane out from under the image on screen. ui::draw has just
+    // painted fresh cells over the old image's footprint, so a targeted clear
+    // would erase them: repaint everything instead.
+    if full_repaint_needed(graphics_shown.as_ref().map(|(_, a)| *a), app.preview_area) {
+        *graphics_shown = None;
+        terminal.backend_mut().write_all(KITTY_CLEAR_ALL)?;
+        terminal.clear()?;
+        terminal.draw(|frame| ui::draw(frame, app))?;
+    }
     sync_preview_graphics(terminal, app, graphics_shown)
+}
+
+/// True when an image is on screen in `shown` but the preview pane is now at
+/// a different `new_area`.
+fn full_repaint_needed(shown: Option<Rect>, new_area: Rect) -> bool {
+    shown.is_some_and(|a| a != new_area)
 }
 
 /// True when the image currently on screen must be cleared before this
@@ -354,6 +394,24 @@ fn install_panic_hook() {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn moved_preview_under_a_shown_image_forces_a_full_repaint() {
+        let a = Rect::new(40, 3, 50, 20);
+        assert!(full_repaint_needed(Some(a), Rect::new(0, 3, 50, 20)));
+        assert!(full_repaint_needed(Some(a), Rect::new(40, 3, 30, 20)));
+        assert!(!full_repaint_needed(Some(a), a));
+        assert!(!full_repaint_needed(None, a));
+    }
+
+    #[test]
+    fn keys_are_dropped_for_50ms_after_a_paste() {
+        let t0 = Instant::now();
+        assert!(!key_blocked_after_paste(None, t0));
+        assert!(key_blocked_after_paste(Some(t0), t0));
+        assert!(key_blocked_after_paste(Some(t0), t0 + Duration::from_millis(49)));
+        assert!(!key_blocked_after_paste(Some(t0), t0 + Duration::from_millis(50)));
+    }
 
     #[test]
     fn image_going_away_is_cleared_before_draw() {

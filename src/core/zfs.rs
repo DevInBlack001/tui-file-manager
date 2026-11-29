@@ -6,9 +6,8 @@
 // bounded output. Execution sits behind `ZfsRunner` so tests use a fake.
 
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-
-use crate::fs::ops::resolve_bin;
 
 /// Longest accepted pool name (ZFS itself limits dataset names to 255).
 const MAX_POOL_NAME: usize = 255;
@@ -36,11 +35,124 @@ pub trait ZfsRunner: Send + Sync {
 /// Real runner: `setsid -w pkexec <abs zpool> <args>`.
 pub struct PkexecRunner;
 
+/// pkexec and setsid are pinned: a `$PATH` search could pick a planted
+/// binary that then runs the privileged request.
+pub const PKEXEC_PATH: &str = "/usr/bin/pkexec";
+pub const SETSID_PATH: &str = "/usr/bin/setsid";
+/// Directories searched for `zpool`, in order, when `FIM_ZPOOL` is unset.
+pub const ZPOOL_DIRS: &[&str] = &["/usr/bin", "/usr/sbin", "/sbin", "/usr/local/sbin"];
+
+/// A binary that may be run with privileges is a regular file owned by
+/// `owner_uid` (root in production) that is not writable by group or others.
+pub fn check_trusted(path: &Path, owner_uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.uid() != owner_uid {
+        return Err(format!("{} is not owned by root, refusing to run it with privileges", path.display()));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(format!("{} is writable by group or others, refusing to run it with privileges", path.display()));
+    }
+    Ok(())
+}
+
+/// Find `zpool`: the `FIM_ZPOOL` override (must be absolute) first, then each
+/// of `dirs` in order. The first file found is the one used and must pass
+/// `check_trusted`; an untrusted file is an error, never skipped for a later
+/// candidate.
+pub fn resolve_zpool_in(env_override: Option<&str>, dirs: &[&str], owner_uid: u32) -> Result<PathBuf, String> {
+    let candidate = match env_override.filter(|v| !v.is_empty()) {
+        Some(v) => {
+            let p = PathBuf::from(v);
+            if !p.is_absolute() {
+                return Err("FIM_ZPOOL must be an absolute path".to_string());
+            }
+            if !p.is_file() {
+                return Err(format!("FIM_ZPOOL points to a missing file: {}", p.display()));
+            }
+            p
+        }
+        None => dirs
+            .iter()
+            .map(|d| Path::new(d).join("zpool"))
+            .find(|p| p.is_file())
+            .ok_or_else(|| "zfs not installed (zpool not found)".to_string())?,
+    };
+    check_trusted(&candidate, owner_uid)?;
+    Ok(candidate)
+}
+
+fn resolve_zpool() -> Result<PathBuf, String> {
+    resolve_zpool_in(std::env::var("FIM_ZPOOL").ok().as_deref(), ZPOOL_DIRS, 0)
+}
+
+/// A pinned helper must exist and be trusted.
+fn pinned(path: &str, what: &str) -> Result<PathBuf, String> {
+    let p = PathBuf::from(path);
+    if !p.is_file() {
+        return Err(format!("{what} not found at {path}"));
+    }
+    check_trusted(&p, 0)?;
+    Ok(p)
+}
+
+/// Login name of the real user (getpwuid_r on the real uid, never an
+/// environment variable).
+pub fn current_username() -> Option<String> {
+    let uid = unsafe { libc::getuid() };
+    let mut buf = vec![0u8; 1024];
+    loop {
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut result) };
+        if rc == libc::ERANGE && buf.len() < 64 * 1024 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) };
+        return name.to_str().ok().map(str::to_owned);
+    }
+}
+
+/// Where imported pools mount: `/run/media/<user>`.
+pub fn altroot_for(user: &str) -> Result<PathBuf, String> {
+    let ok = !user.is_empty()
+        && user.len() <= 32
+        && user.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        && user.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    if !ok {
+        return Err("cannot determine a safe mount location for this user".to_string());
+    }
+    Ok(Path::new("/run/media").join(user))
+}
+
+/// The altroot for the real user.
+pub fn default_altroot() -> Result<PathBuf, String> {
+    let user = current_username().ok_or_else(|| "cannot determine the current user".to_string())?;
+    altroot_for(&user)
+}
+
+/// An altroot must be absolute and made of plain components only (no `..`,
+/// no `.`), and must not be `/` itself.
+pub fn valid_altroot(path: &Path) -> bool {
+    use std::path::Component;
+    let mut comps = path.components();
+    comps.next() == Some(Component::RootDir)
+        && path.components().count() > 1
+        && path.components().skip(1).all(|c| matches!(c, Component::Normal(n) if !n.to_string_lossy().contains(['\0', '\n'])))
+}
+
 impl ZfsRunner for PkexecRunner {
     fn run(&self, zpool_args: &[&str]) -> Result<CmdOutput, String> {
-        let zpool = resolve_bin("zpool").ok_or_else(|| "zfs not installed".to_string())?;
-        let pkexec = resolve_bin("pkexec").ok_or_else(|| "pkexec not found".to_string())?;
-        let setsid = resolve_bin("setsid").ok_or_else(|| "setsid not found (needed to keep pkexec off the terminal)".to_string())?;
+        let zpool = resolve_zpool()?;
+        let pkexec = pinned(PKEXEC_PATH, "pkexec")?;
+        let setsid = pinned(SETSID_PATH, "setsid (needed to keep pkexec off the terminal)")?;
         let argv = build_argv(&pkexec, &zpool, zpool_args);
         let mut child = Command::new(setsid)
             .args(argv)
@@ -154,12 +266,18 @@ pub fn list_importable(runner: &dyn ZfsRunner) -> Result<Vec<String>, String> {
     if out.code == Some(0) { Ok(parse_importable(&out.stdout)) } else { Err(failure(&out)) }
 }
 
-/// `zpool import <pool>` (datasets mount normally).
-pub fn import_pool(runner: &dyn ZfsRunner, pool: &str) -> Result<(), String> {
+/// `zpool import -R <altroot> -o mntopts=nosuid,nodev <pool>`: datasets mount
+/// under the altroot with setuid and device nodes disabled, so a foreign pool
+/// cannot place a setuid binary or device node on the running system.
+pub fn import_pool(runner: &dyn ZfsRunner, pool: &str, altroot: &Path) -> Result<(), String> {
     if !valid_pool_name(pool) {
         return Err("invalid pool name".to_string());
     }
-    let out = runner.run(&["import", pool])?;
+    if !valid_altroot(altroot) {
+        return Err("invalid mount location".to_string());
+    }
+    let altroot = altroot.to_str().ok_or_else(|| "invalid mount location".to_string())?;
+    let out = runner.run(&["import", "-R", altroot, "-o", "mntopts=nosuid,nodev", pool])?;
     if out.code == Some(0) { Ok(()) } else { Err(failure(&out)) }
 }
 
@@ -278,8 +396,83 @@ pub mod tests {
     fn invalid_names_never_reach_the_runner() {
         let r = FakeRunner::ok("");
         assert!(export_pool(&r, "-f").is_err());
-        assert!(import_pool(&r, "a b").is_err());
+        assert!(import_pool(&r, "a b", Path::new("/run/media/u")).is_err());
+        assert!(import_pool(&r, "tank", Path::new("relative")).is_err());
+        assert!(import_pool(&r, "tank", Path::new("/run/media/../etc")).is_err());
+        assert!(import_pool(&r, "tank", Path::new("/")).is_err());
         assert!(r.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn altroot_is_under_run_media_for_safe_user_names() {
+        assert_eq!(altroot_for("alice").unwrap(), PathBuf::from("/run/media/alice"));
+        assert_eq!(altroot_for("le_4rchitect").unwrap(), PathBuf::from("/run/media/le_4rchitect"));
+        for bad in ["", "..", "a/b", "-x", "a b", "a\nb", &"u".repeat(33)] {
+            assert!(altroot_for(bad).is_err(), "{bad:?}");
+        }
+        assert!(valid_altroot(Path::new("/run/media/alice")));
+    }
+
+    #[test]
+    fn real_uid_lookup_returns_a_name() {
+        let name = current_username().expect("passwd entry for the current uid");
+        assert!(!name.is_empty());
+    }
+
+    #[test]
+    fn trust_check_enforces_owner_and_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("zpool");
+        std::fs::write(&f, b"#!/bin/sh\n").unwrap();
+        let me = std::fs::metadata(&f).unwrap().uid();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(check_trusted(&f, me).is_ok());
+        // Wrong owner.
+        assert!(check_trusted(&f, me + 1).unwrap_err().contains("not owned by root"));
+        // Group or world writable.
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(check_trusted(&f, me).unwrap_err().contains("writable"));
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o757)).unwrap();
+        assert!(check_trusted(&f, me).is_err());
+        // Directories are not binaries.
+        assert!(check_trusted(d.path(), me).is_err());
+    }
+
+    #[test]
+    fn zpool_resolution_order_env_then_dirs_first_match_wins() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let t = tempfile::tempdir().unwrap();
+        let mk = |sub: &str, mode: u32| {
+            let d = t.path().join(sub);
+            std::fs::create_dir_all(&d).unwrap();
+            let f = d.join("zpool");
+            std::fs::write(&f, b"x").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
+            d
+        };
+        let (a, b) = (mk("a", 0o755), mk("b", 0o755));
+        let me = std::fs::metadata(a.join("zpool")).unwrap().uid();
+        let dirs = [a.to_str().unwrap(), b.to_str().unwrap()];
+        assert_eq!(resolve_zpool_in(None, &dirs, me).unwrap(), a.join("zpool"));
+        // The env override beats the directory list.
+        let over = b.join("zpool");
+        assert_eq!(resolve_zpool_in(over.to_str(), &dirs, me).unwrap(), over);
+        // Empty override is ignored; relative override is refused.
+        assert_eq!(resolve_zpool_in(Some(""), &dirs, me).unwrap(), a.join("zpool"));
+        assert!(resolve_zpool_in(Some("zpool"), &dirs, me).unwrap_err().contains("absolute"));
+        // An untrusted first match is an error, not skipped for a later one.
+        std::fs::set_permissions(a.join("zpool"), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(resolve_zpool_in(None, &dirs, me).is_err());
+        // Nothing found.
+        assert!(resolve_zpool_in(None, &["/nonexistent-dir-for-fim"], me).unwrap_err().contains("not installed"));
+    }
+
+    #[test]
+    fn pinned_binaries_are_absolute_usr_bin_paths() {
+        assert_eq!(PKEXEC_PATH, "/usr/bin/pkexec");
+        assert_eq!(SETSID_PATH, "/usr/bin/setsid");
+        assert_eq!(ZPOOL_DIRS, ["/usr/bin", "/usr/sbin", "/sbin", "/usr/local/sbin"]);
     }
 
     #[test]
@@ -297,9 +490,12 @@ pub mod tests {
     fn list_and_import_use_expected_arguments() {
         let r = FakeRunner::ok(IMPORT_SAMPLE);
         assert_eq!(list_importable(&r).unwrap().len(), 2);
-        import_pool(&r, "tank").unwrap();
+        import_pool(&r, "tank", Path::new("/run/media/alice")).unwrap();
         let calls = r.calls.lock().unwrap();
         assert_eq!(calls[0], vec!["import".to_string()]);
-        assert_eq!(calls[1], vec!["import".to_string(), "tank".to_string()]);
+        assert_eq!(
+            calls[1],
+            ["import", "-R", "/run/media/alice", "-o", "mntopts=nosuid,nodev", "tank"].map(String::from).to_vec()
+        );
     }
 }

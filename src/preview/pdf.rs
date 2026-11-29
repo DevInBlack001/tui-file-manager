@@ -2,9 +2,14 @@
 // PDF text preview via pdftotext(1). Shows a short message if pdftotext
 // is not available.
 
+use crate::preview::text::{clip_line, MAX_LINE_CHARS};
+use crate::sanitize::sanitize_line;
+
 const PDFTOTEXT_PATH: &str = "/usr/bin/pdftotext";
 /// Maximum bytes read from pdftotext's stdout.
 const MAX_OUTPUT_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
+/// pdftotext is killed when it runs longer than this.
+const PDF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Message shown when pdftotext is not installed.
 pub fn missing_tool_message() -> String {
@@ -16,10 +21,9 @@ pub fn missing_tool_message() -> String {
 /// If `/usr/bin/pdftotext` is absent, returns `Unavailable` with an install
 /// hint. On success returns `Text`.
 pub fn render(path: &std::path::Path, max_lines: usize) -> crate::preview::PreviewContent {
-    // TOCTOU guard.
-    if path.is_symlink() {
+    if !crate::fs::safe::is_regular(path) {
         return crate::preview::PreviewContent::Unavailable(
-            "preview not available for symbolic links".to_owned(),
+            "preview not available for this file type".to_owned(),
         );
     }
 
@@ -42,42 +46,45 @@ pub fn render(path: &std::path::Path, max_lines: usize) -> crate::preview::Previ
     }
 }
 
-/// Invoke pdftotext and collect its stdout lines (capped at 2 MiB).
-fn run_pdftotext(path_str: &str, max_lines: usize) -> Result<Vec<String>, String> {
-    // "-" as the output file argument tells pdftotext to write to stdout.
-    let output = std::process::Command::new(PDFTOTEXT_PATH)
-        .args([
-            "-l", "1",       // first page only
-            "-enc", "UTF-8", // force UTF-8 output
-            "--",            // end of options
-            path_str,
-            "-",             // output to stdout
-        ])
-        // See preview/image.rs's chafa --probe fix: never let a subprocess
-        // inherit our real controlling terminal on stdin.
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("failed to start pdftotext: {}", e))?;
-
-    if !output.status.success() {
-        return Err(format!(
-            "pdftotext exited with status {} ({})",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-                .lines()
-                .next()
-                .unwrap_or("no detail")
-        ));
-    }
-
-    // Cap to MAX_OUTPUT_BYTES before splitting.
-    let raw_len = output.stdout.len().min(MAX_OUTPUT_BYTES as usize);
-    let raw = &output.stdout[..raw_len];
-    let text = String::from_utf8_lossy(raw);
-    let lines: Vec<String> = text
+/// Split pdftotext output into at most `max_lines` clipped, sanitized lines.
+fn to_lines(bytes: &[u8], max_lines: usize) -> Vec<String> {
+    String::from_utf8_lossy(bytes)
         .split('\n')
         .take(max_lines)
-        .map(|l| l.to_owned())
-        .collect();
-    Ok(lines)
+        .map(|l| sanitize_line(&clip_line(l.trim_end_matches('\r'), MAX_LINE_CHARS)))
+        .collect()
+}
+
+/// Invoke pdftotext and collect its stdout lines. Output is read through a
+/// 2 MiB cap and the process is killed at the cap or after PDF_TIMEOUT.
+fn run_pdftotext(path_str: &str, max_lines: usize) -> Result<Vec<String>, String> {
+    let mut cmd = std::process::Command::new(PDFTOTEXT_PATH);
+    // "-" as the output file argument tells pdftotext to write to stdout.
+    cmd.args([
+        "-l", "1",       // first page only
+        "-enc", "UTF-8", // force UTF-8 output
+        "--",            // end of options
+        path_str,
+        "-",             // output to stdout
+    ]);
+    // run_capped uses a null stdin (see preview/image.rs's chafa --probe fix).
+    let out = crate::preview::proc::run_capped(cmd, MAX_OUTPUT_BYTES, PDF_TIMEOUT)
+        .map_err(|e| format!("pdftotext: {e}"))?;
+    if !out.success {
+        return Err("pdftotext could not read this file".to_owned());
+    }
+    Ok(to_lines(&out.bytes, max_lines))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_are_clipped_and_sanitized() {
+        let text = format!("ok\u{1b}]52;c;QQ==\u{7}\r\n{}\n", "z".repeat(5000));
+        let l = to_lines(text.as_bytes(), 10);
+        assert!(!l[0].contains('\u{1b}') && !l[0].contains('\u{7}'));
+        assert!(l[1].chars().count() <= MAX_LINE_CHARS + 1);
+    }
 }

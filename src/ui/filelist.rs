@@ -26,13 +26,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {
     let title = if app.viewing_recents {
         " Recents ".to_string()
     } else {
-        format!(" {} ", app.cwd.display())
+        format!(" {} ", crate::sanitize::sanitize_display(&app.cwd.display().to_string()))
     };
 
     let mut title_spans = vec![Span::styled(title, Style::default().fg(theme.fg_bright))];
     if !app.filter.is_empty() {
         title_spans.push(Span::styled(
-            format!("[filter: {}] ", app.filter),
+            format!("[filter: {}] ", crate::sanitize::sanitize_display(&app.filter)),
             Style::default().fg(theme.yellow),
         ));
     }
@@ -413,7 +413,7 @@ fn read_child_names(path: &std::path::Path) -> Vec<String> {
     let mut names: Vec<String> = read_dir
         .take(SIDE_LISTING_CAP)
         .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .map(|e| crate::sanitize::sanitize_display(&e.file_name().to_string_lossy()))
         .collect();
     names.sort();
     names
@@ -462,7 +462,7 @@ fn render_parent_column(frame: &mut Frame, area: Rect, app: &App, theme: &Theme)
     let mut names: Vec<String> = read_dir
         .take(SIDE_LISTING_CAP)
         .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .map(|e| crate::sanitize::sanitize_display(&e.file_name().to_string_lossy()))
         .collect();
     names.sort();
 

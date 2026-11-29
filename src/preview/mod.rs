@@ -2,6 +2,7 @@ pub mod directory;
 pub mod glyph;
 pub mod image;
 pub mod pdf;
+pub mod proc;
 pub mod text;
 pub mod video;
 
@@ -121,9 +122,14 @@ impl<T> Default for LatestSlot<T> {
     }
 }
 
+/// What the worker sends back: the path it rendered, the content, and the
+/// MIME type it detected (None for directories). MIME detection can run the
+/// `file` subprocess, so it happens here and never on the UI thread.
+pub type PreviewResult = (PathBuf, PreviewContent, Option<String>);
+
 pub struct Previewer {
     slot: Arc<LatestSlot<PreviewRequest>>,
-    pub receiver: Receiver<(PathBuf, PreviewContent)>,
+    pub receiver: Receiver<PreviewResult>,
 }
 
 impl Drop for Previewer {
@@ -142,15 +148,16 @@ impl Previewer {
     pub fn new() -> Self {
         let slot = Arc::new(LatestSlot::<PreviewRequest>::new());
         let worker_slot = Arc::clone(&slot);
-        let (res_tx, res_rx) = mpsc::channel::<(PathBuf, PreviewContent)>();
+        let (res_tx, res_rx) = mpsc::channel::<PreviewResult>();
 
         thread::spawn(move || {
             let truecolor = image::detect_truecolor();
             let graphics = image::detect_graphics_format();
             let passthrough = image::detect_passthrough();
             while let Some(req) = worker_slot.take() {
-                let content = render_preview(&req, truecolor, graphics, passthrough);
-                let _ = res_tx.send((req.path, content));
+                let mime = (!req.is_dir).then(|| crate::fs::mime::detect(&req.path));
+                let content = render_with_mime(&req, mime.as_deref(), truecolor, graphics, passthrough);
+                let _ = res_tx.send((req.path, content, mime));
             }
         });
 
@@ -254,11 +261,8 @@ const EXTENSION_GLYPHS: &[(Kind, &[&str])] = &[
 /// its content is treated the same way. A bounded read of the first line
 /// only.
 fn is_ssh_key_file(path: &std::path::Path) -> bool {
-    use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(path) else { return false };
-    let mut buf = [0u8; 64];
-    let Ok(n) = file.read(&mut buf) else { return false };
-    let head = String::from_utf8_lossy(&buf[..n]);
+    let Some(buf) = crate::fs::safe::read_head(path, 64) else { return false };
+    let head = String::from_utf8_lossy(&buf);
     (head.starts_with("-----BEGIN ") && head.contains("PRIVATE KEY"))
         || head.starts_with("ssh-")
         || head.starts_with("ecdsa-sha2-")
@@ -266,16 +270,28 @@ fn is_ssh_key_file(path: &std::path::Path) -> bool {
 
 /// True when the first four bytes are the ELF magic.
 fn is_elf_file(path: &std::path::Path) -> bool {
-    use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(path) else { return false };
-    let mut buf = [0u8; 4];
-    file.read_exact(&mut buf).is_ok() && buf == *b"\x7fELF"
+    crate::fs::safe::read_head(path, 4).is_some_and(|b| b == *b"\x7fELF")
 }
 
-/// True for numbered shared library names such as `libfoo.so.1.2`.
+/// True for numbered shared library names such as `libfoo.so.1.2.3`: what
+/// follows `.so.` must be dot-separated digits only.
 fn is_versioned_shared_lib(name: &str) -> bool {
-    name.to_lowercase().contains(".so.")
+    let lower = name.to_lowercase();
+    let Some(at) = lower.find(".so.") else { return false };
+    let version = &lower[at + 4..];
+    !version.is_empty()
+        && version.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
+
+/// Extensions in the glyph table that are commonly plain text as well
+/// (`nohup.out`, CSV saved as `.dat`). The first 4 KiB decide: text when
+/// they hold no NUL byte and look like UTF-8, the glyph otherwise.
+const AMBIGUOUS_EXTENSIONS: &[&str] =
+    &["out", "dat", "run", "res", "lib", "sys", "pkg", "symbols", "flat", "nls"];
+
+/// Extensions chafa commonly cannot decode; a decoder failure on one of
+/// them shows the picture glyph instead of an error.
+const UNDECODABLE_IMAGE_EXTENSIONS: &[&str] = &["tga", "bmp", "ico", "psd", "dds", "exr"];
 
 /// Glyph for a lowercase extension from `EXTENSION_GLYPHS`, or `None` when
 /// the table does not list it.
@@ -316,11 +332,26 @@ fn unknown_glyph(path: &std::path::Path, ext: &str) -> PreviewContent {
     } else {
         crate::fs::mime::brief_description(path).unwrap_or_default()
     };
-    with_size(glyph::file_icon(&caption), path)
+    // The caption comes from a file name or from `file` output: both are
+    // untrusted, so control characters never reach the glyph.
+    with_size(glyph::file_icon(&crate::sanitize::sanitize_display(&caption)), path)
 }
 
+/// Render a preview, detecting the MIME type itself.
+#[cfg(test)]
 fn render_preview(
     req: &PreviewRequest,
+    truecolor: bool,
+    graphics: Option<&str>,
+    passthrough: Option<&str>,
+) -> PreviewContent {
+    let mime = (!req.is_dir).then(|| crate::fs::mime::detect(&req.path));
+    render_with_mime(req, mime.as_deref(), truecolor, graphics, passthrough)
+}
+
+fn render_with_mime(
+    req: &PreviewRequest,
+    mime: Option<&str>,
     truecolor: bool,
     graphics: Option<&str>,
     passthrough: Option<&str>,
@@ -329,14 +360,32 @@ fn render_preview(
     if req.is_dir {
         return directory::render(path);
     }
+    // FIFOs, sockets and devices are never opened: a probe could block or
+    // read live input. Symlinks are allowed through to the name-based
+    // checks; every opener refuses to follow them.
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() || m.file_type().is_symlink() => {}
+        Ok(m) => {
+            return PreviewContent::Unavailable(format!(
+                "not a regular file ({})",
+                crate::fs::safe::kind_name(m.file_type())
+            ));
+        }
+        Err(e) => return PreviewContent::Unavailable(format!("cannot stat file: {e}")),
+    }
+    let mime = mime.unwrap_or("application/octet-stream");
 
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_lowercase())
         .unwrap_or_default();
-    if let Some(g) = extension_glyph(&ext) {
-        return with_size(g, path);
+    // Ambiguous extensions are decided by content, not by name.
+    let ambiguous_text = AMBIGUOUS_EXTENSIONS.contains(&ext.as_str()) && text::sniff_is_text(path);
+    if !ambiguous_text {
+        if let Some(g) = extension_glyph(&ext) {
+            return with_size(g, path);
+        }
     }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if is_versioned_shared_lib(name) {
@@ -346,29 +395,38 @@ fn render_preview(
         return with_size(glyph::ssh_key(), path);
     }
     if ext == "map" {
+        // A map with NUL bytes is not JSON text.
+        if text::looks_binary(path) {
+            return unknown_glyph(path, &ext);
+        }
         return text::render_sourcemap(path, req.width);
     }
+    if ambiguous_text {
+        return text::render(path, req.max_text_lines);
+    }
 
-    let mime = crate::fs::mime::detect(path);
-    if crate::fs::mime::is_text(&mime) {
+    if crate::fs::mime::is_text(mime) {
         if text::looks_binary(path) {
             return unknown_glyph(path, &ext);
         }
         text::render(path, req.max_text_lines)
-    } else if crate::fs::mime::is_image(&mime) {
+    } else if crate::fs::mime::is_image(mime) {
         match image::render(path, req.width, req.height, truecolor, graphics, passthrough) {
-            // chafa could not decode this format (tga, bmp, psd, ...): show
-            // a picture glyph instead of an error.
+            // chafa could not decode a format it is known to struggle with
+            // (tga, bmp, psd, ...): show a picture glyph. Timeouts, read
+            // errors and permission failures keep their own message.
             PreviewContent::Unavailable(_)
-                if !path.is_symlink() && std::path::Path::new("/usr/bin/chafa").exists() =>
+                if UNDECODABLE_IMAGE_EXTENSIONS.contains(&ext.as_str())
+                    && !path.is_symlink()
+                    && std::path::Path::new(image::CHAFA_PATH).exists() =>
             {
-                with_size(glyph::picture(&ext.to_uppercase()), path)
+                with_size(glyph::picture(&crate::sanitize::sanitize_display(&ext.to_uppercase())), path)
             }
             other => other,
         }
-    } else if crate::fs::mime::is_video(&mime) && req.video_thumbs {
+    } else if crate::fs::mime::is_video(mime) && req.video_thumbs {
         video::render(path, req.width, req.height, truecolor, graphics, passthrough)
-    } else if crate::fs::mime::is_pdf(&mime) {
+    } else if crate::fs::mime::is_pdf(mime) {
         pdf::render(path, req.max_text_lines)
     } else if ext.is_empty() && is_elf_file(path) {
         with_size(glyph::executable(), path)
@@ -487,10 +545,9 @@ mod tests {
         }
     }
 
-    fn scratch(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("fim-prev-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    /// A temp dir removed on drop, even when the test panics.
+    fn scratch(_tag: &str) -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
     }
 
     fn glyph_of(p: &std::path::Path) -> Vec<GlyphLine> {
@@ -507,57 +564,145 @@ mod tests {
     #[test]
     fn unknown_extension_gets_neutral_glyph_captioned_with_extension() {
         let d = scratch("unk");
-        let p = d.join("blob.nfo");
+        let p = d.path().join("blob.nfo");
         std::fs::write(&p, [0u8, 1, 2, 3, 0xff, 0xfe, 0, 0, 9, 9]).unwrap();
         let t = lines_text(&glyph_of(&p));
         assert!(t.contains(&"NFO".to_owned()), "{t:?}");
         assert_eq!(t.last().unwrap(), "10B");
         assert!(!t.iter().any(|l| l.to_lowercase().contains("binary")));
-        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
     fn extensionless_unknown_file_has_size_and_no_binary_caption() {
         let d = scratch("noext");
-        let p = d.join("mystery");
+        let p = d.path().join("mystery");
         std::fs::write(&p, [0u8, 1, 2, 3, 0x80, 0x81, 0, 0, 7, 7, 0xfe, 0xfd]).unwrap();
         let t = lines_text(&glyph_of(&p));
         assert!(t.last().unwrap().ends_with('B'));
         assert!(!t.iter().any(|l| l.to_lowercase().contains("binary")));
-        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
     fn extensionless_elf_is_bin() {
         let d = scratch("elf");
-        let p = d.join("prog");
+        let p = d.path().join("prog");
         let mut data = b"\x7fELF".to_vec();
         data.extend_from_slice(&[2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 62, 0]);
         std::fs::write(&p, data).unwrap();
         let t = lines_text(&glyph_of(&p));
         assert!(t.contains(&"BIN".to_owned()), "{t:?}");
-        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
     fn versioned_shared_lib_is_dll() {
         let d = scratch("so");
-        let p = d.join("libfoo.so.1");
+        let p = d.path().join("libfoo.so.1");
         std::fs::write(&p, b"\x7fELF").unwrap();
         assert!(lines_text(&glyph_of(&p)).contains(&"DLL".to_owned()));
-        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn versioned_shared_lib_needs_numeric_suffix() {
+        assert!(is_versioned_shared_lib("libfoo.so.1.2.3"));
+        assert!(is_versioned_shared_lib("libfoo.so.6"));
+        assert!(!is_versioned_shared_lib("why.so.serious.txt"));
+        assert!(!is_versioned_shared_lib("libfoo.so."));
+        assert!(!is_versioned_shared_lib("libfoo.so.1..2"));
+        assert!(!is_versioned_shared_lib("libfoo.so"));
+        let d = scratch("so2");
+        let p = d.path().join("why.so.serious.txt");
+        std::fs::write(&p, "just words\n").unwrap();
+        assert!(!matches!(render_preview(&req(&p), false, None, None), PreviewContent::Glyph(_)));
     }
 
     #[test]
     fn typescript_file_is_text_not_video() {
         let d = scratch("ts");
-        let p = d.join("app.ts");
+        let p = d.path().join("app.ts");
         std::fs::write(&p, "export const x: number = 1;\n").unwrap();
         assert!(matches!(
             render_preview(&req(&p), false, None, None),
             PreviewContent::Text(_) | PreviewContent::AnsiText(_)
         ));
-        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn text_in_ambiguous_extensions_is_shown_as_text() {
+        let d = scratch("amb");
+        for name in ["nohup.out", "data.dat", "x.run", "a.res", "b.lib", "c.sys", "d.pkg", "e.symbols", "f.flat", "g.nls"] {
+            let p = d.path().join(name);
+            std::fs::write(&p, "a,b,c\n1,2,3\n").unwrap();
+            assert!(
+                matches!(render_preview(&req(&p), false, None, None), PreviewContent::Text(_) | PreviewContent::AnsiText(_)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn binary_in_ambiguous_extensions_keeps_its_glyph() {
+        let d = scratch("ambbin");
+        let p = d.path().join("nohup.out");
+        std::fs::write(&p, [0u8, 1, 2, 0, 0xff, 0xfe]).unwrap();
+        assert!(lines_text(&glyph_of(&p)).contains(&"BIN".to_owned()));
+        let q = d.path().join("blob.dat");
+        std::fs::write(&q, [b'a', 0, b'b']).unwrap();
+        assert!(lines_text(&glyph_of(&q)).contains(&"DAT".to_owned()));
+        let e = d.path().join("empty.dat");
+        std::fs::write(&e, b"").unwrap();
+        assert!(lines_text(&glyph_of(&e)).contains(&"DAT".to_owned()));
+    }
+
+    #[test]
+    fn fifo_previews_do_not_hang() {
+        use crate::fs::safe::tests::{mkfifo, within_timeout};
+        let d = scratch("fifo");
+        for name in ["aaa.txt", "zzz.ts", "x.map", "k", "p.pdf", "i.png", "v.mp4", "n.dat"] {
+            let p = d.path().join(name);
+            mkfifo(&p);
+            let r = within_timeout(5, move || render_preview(&req(&p), false, None, None));
+            match r {
+                PreviewContent::Unavailable(m) => assert!(m.contains("not a regular file"), "{name}: {m}"),
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_extension_caption_is_sanitized() {
+        let d = scratch("cap");
+        let p = d.path().join("f.a\u{1b}]0;x\u{7}b");
+        std::fs::write(&p, [0u8, 1, 2]).unwrap();
+        let g = glyph_of(&p);
+        let all: String = g.iter().flat_map(|l| l.iter().map(|(s, _)| s.as_str())).collect();
+        assert!(!all.chars().any(crate::sanitize::is_unsafe_char), "{all:?}");
+    }
+
+    #[test]
+    fn binary_map_gets_a_glyph() {
+        let d = scratch("mapbin");
+        let p = d.path().join("x.map");
+        std::fs::write(&p, [b'{', 0, 0, 1, 2]).unwrap();
+        assert!(lines_text(&glyph_of(&p)).contains(&"MAP".to_owned()));
+    }
+
+    #[test]
+    fn large_map_gets_a_partial_summary() {
+        let d = scratch("mapbig");
+        let p = d.path().join("big.js.map");
+        let mut body = String::from(r#"{"version":3,"sources":["a.ts","b.ts","c.ts"],"sourcesContent":[""#);
+        body.push_str(&"q".repeat(400_000));
+        body.push_str("\"]}");
+        std::fs::write(&p, body).unwrap();
+        match render_preview(&req(&p), false, None, None) {
+            PreviewContent::Text(l) => {
+                assert!(l[0].starts_with("Source map"), "{l:?}");
+                assert!(l.iter().any(|s| s.contains("version: 3")));
+                assert!(l.iter().any(|s| s.contains("sources: 3")));
+                assert!(l.iter().any(|s| s.contains("a.ts")));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -568,12 +713,11 @@ mod tests {
     #[test]
     fn sourcemap_file_gets_summary_text() {
         let d = scratch("map");
-        let p = d.join("app.js.map");
+        let p = d.path().join("app.js.map");
         std::fs::write(&p, r#"{"version":3,"sources":["a.ts","b.ts"],"mappings":"AAAA"}"#).unwrap();
         match render_preview(&req(&p), false, None, None) {
             PreviewContent::Text(l) => assert_eq!(l[0], "Source map"),
             other => panic!("{other:?}"),
         }
-        std::fs::remove_dir_all(&d).unwrap();
     }
 }

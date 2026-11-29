@@ -28,6 +28,7 @@ fn mode_label(app: &App) -> &'static str {
         Mode::DropChoice { .. } => "DROP",
         Mode::ConfirmZfsExport { .. } => "CONFIRM",
         Mode::ZfsImportPicker { .. } => "ZFS IMPORT",
+        Mode::ConfirmZfsImport { .. } => "CONFIRM",
     }
 }
 
@@ -54,7 +55,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, _hits: &mut HitMap) {
         spans.extend(l.spans);
     } else if let Some(status) = &app.status {
         let color = if status.is_error { theme.red } else { theme.green };
-        spans.push(Span::styled(status.text.clone(), Style::default().fg(color)));
+        spans.push(Span::styled(crate::sanitize::sanitize_display(&status.text), Style::default().fg(color)));
     } else {
         spans.push(Span::styled(HINTS, Style::default().fg(theme.muted)));
     }

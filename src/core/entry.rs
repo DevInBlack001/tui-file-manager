@@ -265,12 +265,13 @@ impl Entry {
     ///   '@' for valid symlinks, '!' for broken symlinks, no suffix for
     ///   directories (color and icon mark them) or regular files.
     pub fn display_name(&self) -> String {
+        let name = crate::sanitize::sanitize_display(&self.name);
         if self.is_broken_symlink {
-            format!("{}!", self.name)
+            format!("{name}!")
         } else if self.is_symlink {
-            format!("{}@", self.name)
+            format!("{name}@")
         } else {
-            self.name.clone()
+            name
         }
     }
 

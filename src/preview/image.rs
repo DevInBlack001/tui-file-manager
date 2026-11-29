@@ -3,7 +3,7 @@
 // protocol) when the terminal is known to support it, or character-art
 // otherwise.
 
-const CHAFA_PATH: &str = "/usr/bin/chafa";
+pub const CHAFA_PATH: &str = "/usr/bin/chafa";
 /// Maximum bytes read from chafa's stdout.
 const MAX_CHAFA_OUTPUT_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB (raster payloads are larger than character art)
 /// Subprocess timeout in seconds.

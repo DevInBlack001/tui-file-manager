@@ -1,4 +1,3 @@
-use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 
@@ -50,12 +49,16 @@ pub fn looks_like_mpegts(head: &[u8]) -> bool {
 }
 
 fn head_looks_like_mpegts(path: &Path) -> bool {
-    let Ok(file) = std::fs::File::open(path) else { return false };
-    let mut buf = Vec::with_capacity(1024);
-    if file.take(1024).read_to_end(&mut buf).is_err() {
-        return false;
+    crate::fs::safe::read_head(path, 1024).is_some_and(|buf| looks_like_mpegts(&buf))
+}
+
+/// MIME guess from names alone: no file is opened and no process runs, so
+/// it is safe on the UI thread. TypeScript names are assumed to be text.
+pub fn detect_cheap(path: &Path) -> String {
+    if is_text_name(path) {
+        return "text/plain".to_owned();
     }
-    looks_like_mpegts(&buf)
+    mime_guess::from_path(path).first_or_octet_stream().to_string()
 }
 
 /// Detect the MIME type of `path`.
@@ -89,7 +92,11 @@ pub fn detect(path: &Path) -> String {
         return fast;
     }
 
-    // Stage 2: try the system `file` binary.
+    // Stage 2: try the system `file` binary, only on a regular file (it
+    // would open a FIFO or device).
+    if !crate::fs::safe::is_regular(path) {
+        return fast;
+    }
     let file_bin = if Path::new("/usr/bin/file").exists() {
         "/usr/bin/file"
     } else if Path::new("/bin/file").exists() {
@@ -120,6 +127,9 @@ pub fn detect(path: &Path) -> String {
 /// Short `file --brief` description of `path` (first line, at most 30
 /// characters), or `None` when `file` is missing or prints nothing.
 pub fn brief_description(path: &Path) -> Option<String> {
+    if !crate::fs::safe::is_regular(path) {
+        return None;
+    }
     let file_bin = ["/usr/bin/file", "/bin/file"].into_iter().find(|p| Path::new(p).exists())?;
     let out = Command::new(file_bin)
         .args(["--brief", "--"])
@@ -184,6 +194,27 @@ pub fn is_binary(mime: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::safe::tests::{mkfifo, within_timeout};
+
+    #[test]
+    fn fifo_named_ts_does_not_hang_detect() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("zzz.ts");
+        mkfifo(&p);
+        let m = within_timeout(3, move || detect(&p));
+        assert_eq!(m, "text/plain");
+    }
+
+    #[test]
+    fn fifo_with_unknown_extension_skips_file_subprocess() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("weird.zzqq");
+        mkfifo(&p);
+        let p2 = p.clone();
+        let m = within_timeout(3, move || detect(&p2));
+        assert_eq!(m, "application/octet-stream");
+        assert!(within_timeout(3, move || brief_description(&p)).is_none());
+    }
 
     fn mpegts_sample() -> Vec<u8> {
         let mut v = vec![0u8; 188 * 6];
@@ -213,8 +244,8 @@ mod tests {
 
     #[test]
     fn ts_file_with_source_is_text() {
-        let dir = std::env::temp_dir().join(format!("fim-mime-ts-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         for name in ["a.ts", "b.mts", "c.cts", "d.tsx"] {
             let p = dir.join(name);
             std::fs::write(&p, "export const x: number = 1;\n").unwrap();
@@ -223,7 +254,6 @@ mod tests {
         let video = dir.join("clip.ts");
         std::fs::write(&video, mpegts_sample()).unwrap();
         assert!(is_video(&detect(&video)));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

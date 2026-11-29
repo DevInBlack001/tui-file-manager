@@ -299,25 +299,35 @@ fn query_list_socket() -> Option<Vec<u8>> {
 /// enqueue is rejected with an error.
 fn validate_sources(sources: &[PathBuf]) -> Result<(), TransferError> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    validate_sources_in(sources, &home)
+}
+
+/// Every source is canonicalized (this resolves a symlink in any path
+/// component, and `..`). A source whose real location differs from the path
+/// given (a symlink somewhere in it, or `..`) must resolve inside `home`;
+/// a source that is already its own canonical path may live anywhere (for
+/// example a mounted drive). Sources that are not regular files or
+/// directories (FIFOs, sockets, devices) are rejected. The daemon repeats
+/// its own validation; this check does not replace it.
+fn validate_sources_in(sources: &[PathBuf], home: &Path) -> Result<(), TransferError> {
+    let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    let reject = |msg: String| Err(TransferError::EnqueueFailed(msg));
 
     for src in sources {
-        if src.is_symlink() {
-            match src.canonicalize() {
-                Ok(canonical) => {
-                    if !canonical.starts_with(&home) {
-                        return Err(TransferError::EnqueueFailed(format!(
-                            "symlink source '{}' resolves outside home directory and was rejected",
-                            src.display()
-                        )));
-                    }
-                }
-                Err(e) => {
-                    return Err(TransferError::EnqueueFailed(format!(
-                        "could not canonicalize symlink source '{}': {e}",
-                        src.display()
-                    )));
-                }
-            }
+        let shown = crate::sanitize::sanitize_display(&src.display().to_string());
+        let canonical = match src.canonicalize() {
+            Ok(c) => c,
+            Err(e) => return reject(format!("could not resolve source '{shown}': {e}")),
+        };
+        let ft = std::fs::symlink_metadata(&canonical).map(|m| m.file_type());
+        if !ft.is_ok_and(|t| t.is_file() || t.is_dir()) {
+            return reject(format!("source '{shown}' is not a regular file or directory"));
+        }
+        let lexical: PathBuf = src.components().collect();
+        if canonical != lexical && !canonical.starts_with(&home) {
+            return reject(format!(
+                "source '{shown}' resolves outside the home directory and was rejected"
+            ));
         }
     }
     Ok(())
@@ -426,4 +436,57 @@ fn resolve_ftctl(override_path: Option<&Path>) -> Option<PathBuf> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    fn dirs2() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let out = t.path().join("outside");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("secret"), b"s").unwrap();
+        std::fs::write(home.join("mine"), b"m").unwrap();
+        (t, home, out)
+    }
+
+    #[test]
+    fn plain_sources_inside_and_outside_home_are_accepted() {
+        let (_t, home, out) = dirs2();
+        assert!(validate_sources_in(&[home.join("mine"), out.join("secret")], &home).is_ok());
+    }
+
+    #[test]
+    fn symlinked_last_component_outside_home_is_rejected() {
+        let (_t, home, out) = dirs2();
+        std::os::unix::fs::symlink(out.join("secret"), home.join("link")).unwrap();
+        assert!(validate_sources_in(&[home.join("link")], &home).is_err());
+    }
+
+    #[test]
+    fn symlinked_parent_outside_home_is_rejected() {
+        let (_t, home, out) = dirs2();
+        std::os::unix::fs::symlink(&out, home.join("dirlink")).unwrap();
+        assert!(validate_sources_in(&[home.join("dirlink").join("secret")], &home).is_err());
+    }
+
+    #[test]
+    fn dotdot_escape_is_rejected_and_dotdot_inside_home_is_fine() {
+        let (_t, home, _out) = dirs2();
+        std::fs::create_dir(home.join("sub")).unwrap();
+        assert!(validate_sources_in(&[home.join("sub").join("..").join("..").join("outside").join("secret")], &home).is_err());
+        assert!(validate_sources_in(&[home.join("sub").join("..").join("mine")], &home).is_ok());
+    }
+
+    #[test]
+    fn fifo_and_missing_sources_are_rejected() {
+        let (_t, home, _out) = dirs2();
+        let f = home.join("pipe");
+        crate::fs::safe::tests::mkfifo(&f);
+        assert!(validate_sources_in(&[f], &home).is_err());
+        assert!(validate_sources_in(&[home.join("nope")], &home).is_err());
+    }
 }

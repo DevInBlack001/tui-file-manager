@@ -66,7 +66,7 @@ pub fn render_preview(frame: &mut Frame, area: Rect, app: &App) {
             v.iter().map(|l| ansi::parse_line(l)).collect()
         }
         PreviewContent::Text(v) => {
-            v.iter().map(|l| Line::from(l.clone())).collect()
+            v.iter().map(|l| Line::from(crate::sanitize::sanitize_line(l))).collect()
         }
         // Unreachable: handled by the early returns above. Kept as empty
         // arms (never a panic) so this match stays exhaustive.
@@ -93,7 +93,7 @@ pub fn render_preview(frame: &mut Frame, area: Rect, app: &App) {
         }
         PreviewContent::Unavailable(reason) => {
             vec![Line::from(Span::styled(
-                format!("preview unavailable: {reason}"),
+                crate::sanitize::sanitize_display(&format!("preview unavailable: {reason}")),
                 Style::default().fg(theme.muted),
             ))]
         }
@@ -285,13 +285,13 @@ fn child_listing_lines(path: &std::path::Path, theme: &Theme) -> Vec<Line<'stati
     if names.is_empty() {
         return vec![Line::from(Span::styled("(empty directory)".to_string(), Style::default().fg(theme.muted)))];
     }
-    names.into_iter().map(Line::from).collect()
+    names.into_iter().map(|n| Line::from(crate::sanitize::sanitize_display(&n))).collect()
 }
 
 fn stat_line<'a>(label: &'a str, value: &str, theme: &Theme) -> Line<'a> {
     Line::from(vec![
         Span::styled(format!("{label:<9} "), Style::default().fg(theme.muted)),
-        Span::styled(value.to_string(), Style::default().fg(theme.fg)),
+        Span::styled(crate::sanitize::sanitize_display(value), Style::default().fg(theme.fg)),
     ])
 }
 

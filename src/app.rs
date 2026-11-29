@@ -120,9 +120,23 @@ impl Input {
     }
 }
 
-/// Keep the pasted paths that exist, then run the normal payload checks.
+/// Most paths whose filesystem checks run on the UI thread; a drop or paste
+/// of more is validated on a worker (a path on a stalled mount can block).
+const INLINE_CHECK_MAX: usize = 16;
+
+/// Keep the pasted paths that exist and are regular files, directories or
+/// symlinks, then run the normal payload checks. FIFOs, sockets and devices
+/// are dropped so they can never be handed to the transfer daemon.
 fn check_pasted(paths: Vec<PathBuf>, dest: &Path) -> (Vec<PathBuf>, Result<(), String>) {
-    let kept: Vec<PathBuf> = paths.into_iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).collect();
+    let kept: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|p| {
+            std::fs::symlink_metadata(p).is_ok_and(|m| {
+                let t = m.file_type();
+                t.is_file() || t.is_dir() || t.is_symlink()
+            })
+        })
+        .collect();
     if kept.is_empty() {
         return (kept, Err("pasted paths do not exist".to_string()));
     }
@@ -155,6 +169,8 @@ pub enum Mode {
     ConfirmZfsExport { pool: String },
     /// Importable ZFS pools to choose from.
     ZfsImportPicker { pools: Vec<String>, selected: usize },
+    /// Confirm `zpool import -R <altroot> -o mntopts=nosuid,nodev <pool>`.
+    ConfirmZfsImport { pool: String, altroot: PathBuf },
 }
 
 /// Where Eject on a sidebar device goes.
@@ -534,8 +550,11 @@ impl App {
     /// safe to call every loop iteration.
     pub fn poll_preview(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((path, content)) = self.previewer.receiver.try_recv() {
+        while let Ok((path, content, mime)) = self.previewer.receiver.try_recv() {
             if Some(&path) == self.preview_path.as_ref() {
+                if mime.is_some() {
+                    self.focused_mime = mime;
+                }
                 self.preview_content = content;
                 changed = true;
             }
@@ -764,7 +783,10 @@ impl App {
                 self.focused_mime = if is_dir {
                     None
                 } else {
-                    Some(crate::fs::mime::detect(&path))
+                    // Name-only guess now; the preview worker replaces it
+                    // with the real detection (which may open the file or
+                    // run `file`) and never on this thread.
+                    Some(crate::fs::mime::detect_cheap(&path))
                 };
                 self.preview_path = Some(path.clone());
                 if self.config.preview.enabled {
@@ -819,6 +841,11 @@ impl App {
         self.status = Some(StatusMsg { text, is_error: false, at: Instant::now(), live: false });
     }
 
+    #[cfg(test)]
+    pub fn set_status_for_test(&mut self, text: &str, is_error: bool) {
+        self.status = Some(StatusMsg { text: text.to_owned(), is_error, at: Instant::now(), live: false });
+    }
+
     fn set_error(&mut self, text: String) {
         self.status = Some(StatusMsg { text, is_error: true, at: Instant::now(), live: false });
     }
@@ -870,7 +897,7 @@ impl App {
             self.drop_mouse(ev);
             return Action::None;
         }
-        if matches!(self.mode, Mode::ConfirmZfsExport { .. } | Mode::ZfsImportPicker { .. }) {
+        if matches!(self.mode, Mode::ConfirmZfsExport { .. } | Mode::ZfsImportPicker { .. } | Mode::ConfirmZfsImport { .. }) {
             self.zfs_mouse(ev);
             return Action::None;
         }
@@ -974,6 +1001,7 @@ impl App {
             Mode::ContextMenu { items, at, .. } => Some(crate::ui::menu::popup_rect(items, *at, self.screen)),
             Mode::DropChoice { .. } => Some(crate::ui::menu::drop_popup_rect(self.screen)),
             Mode::ConfirmZfsExport { .. } => Some(crate::ui::menu::zfs_confirm_rect(self.screen)),
+            Mode::ConfirmZfsImport { .. } => Some(crate::ui::menu::zfs_import_confirm_rect(self.screen)),
             Mode::ZfsImportPicker { pools, .. } => Some(crate::ui::menu::zfs_picker_rect(pools.len(), self.screen)),
             Mode::Help => Some(crate::ui::help_rect(self.screen)),
             Mode::OpenWithPicker { .. } => Some(crate::ui::open_with_rect(self.screen)),
@@ -1324,7 +1352,7 @@ impl App {
             Ok(None) => {}
             Ok(Some(DropDest::Trash)) => self.trash_paths(&paths),
             Ok(Some(DropDest::Dir(dest))) => {
-                if paths.len() > 1000 {
+                if paths.len() > INLINE_CHECK_MAX {
                     let tx = self.bg_tx.clone();
                     self.tasks_running += 1;
                     self.set_live(format!("checking {} items...", paths.len()));
@@ -1357,7 +1385,9 @@ impl App {
             self.set_error("already in that folder".to_string());
             return;
         }
-        if paths.len() <= 1000 {
+        // Larger payloads were checked on a worker when the popup opened and
+        // are checked again by the enqueue worker (validate_sources).
+        if paths.len() <= INLINE_CHECK_MAX {
             if let Err(e) = mouse::validate_payload(&paths, &dest) {
                 self.set_error(e);
                 return;
@@ -1549,7 +1579,9 @@ impl App {
     /// scrollbar; the window follows the cursor.
     fn scrollbar_to(&mut self, y: u16) {
         let Some(bar) = self.hits.rect_of(Target::Scrollbar(ScrollTarget::List)) else { return };
-        let total = self.visible_entries().len();
+        // No filter: every entry is visible, so skip building the list on
+        // each drag event.
+        let total = if self.filter.is_empty() { self.listing.entries.len() } else { self.visible_entries().len() };
         if total == 0 {
             return;
         }
@@ -1648,7 +1680,7 @@ impl App {
             return;
         }
         let dest = self.cwd.clone();
-        if paths.len() > 16 {
+        if paths.len() > INLINE_CHECK_MAX {
             let tx = self.bg_tx.clone();
             self.tasks_running += 1;
             self.set_live(format!("checking {} items...", paths.len()));
@@ -1709,7 +1741,7 @@ impl App {
     // Navigation
     // -----------------------------------------------------------------------
 
-    fn reload_listing(&mut self) {
+    pub(crate) fn reload_listing(&mut self) {
         self.click_path = None;
         self.close_stale_overlays();
         self.listing = crate::core::read_dir(&self.cwd, self.show_hidden, self.sort_key, self.sort_reverse);
@@ -1942,7 +1974,7 @@ impl App {
             KeyCode::Char('j') | KeyCode::Down => self.mode = Mode::ZfsImportPicker { selected: (selected + 1).min(last), pools },
             KeyCode::Char('k') | KeyCode::Up => self.mode = Mode::ZfsImportPicker { selected: selected.saturating_sub(1), pools },
             KeyCode::Enter => match pools.get(selected).cloned() {
-                Some(pool) => self.run_zfs_import(pool),
+                Some(pool) => self.ask_zfs_import(pool),
                 None => self.mode = Mode::Normal,
             },
             KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
@@ -1951,7 +1983,33 @@ impl App {
         self.mark_dirty();
     }
 
-    fn run_zfs_import(&mut self, pool: String) {
+    /// Importing a foreign pool mounts its datasets, so it always needs a
+    /// confirmation that names the pool and where it will mount.
+    fn ask_zfs_import(&mut self, pool: String) {
+        self.hover = None;
+        self.mark_dirty();
+        match crate::core::zfs::default_altroot() {
+            Ok(altroot) => self.mode = Mode::ConfirmZfsImport { pool, altroot },
+            Err(e) => {
+                self.mode = Mode::Normal;
+                self.set_error(e);
+            }
+        }
+    }
+
+    fn handle_zfs_import_confirm_key(&mut self, key: KeyEvent, pool: String, altroot: PathBuf) {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.run_zfs_import(pool, altroot),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                self.hover = None;
+            }
+            _ => self.mode = Mode::ConfirmZfsImport { pool, altroot },
+        }
+        self.mark_dirty();
+    }
+
+    fn run_zfs_import(&mut self, pool: String, altroot: PathBuf) {
         self.mode = Mode::Normal;
         self.hover = None;
         self.mark_dirty();
@@ -1960,7 +2018,7 @@ impl App {
         self.tasks_running += 1;
         self.set_live(format!("importing pool {pool} (authenticate if asked)..."));
         std::thread::spawn(move || {
-            let result = crate::core::zfs::import_pool(runner.as_ref(), &pool);
+            let result = crate::core::zfs::import_pool(runner.as_ref(), &pool, &altroot);
             let _ = tx.send(BgMsg::ZfsImported { pool, result });
         });
     }
@@ -1988,9 +2046,19 @@ impl App {
                     let pool = pool.clone();
                     self.run_zfs_confirm(b, pool);
                 }
+                (Mode::ConfirmZfsImport { pool, altroot }, Some(Target::PopupButton(b))) => {
+                    let (pool, altroot) = (pool.clone(), altroot.clone());
+                    if b == PopupBtn::Confirm {
+                        self.run_zfs_import(pool, altroot);
+                    } else {
+                        self.mode = Mode::Normal;
+                        self.hover = None;
+                        self.mark_dirty();
+                    }
+                }
                 (Mode::ZfsImportPicker { pools, .. }, Some(Target::PickerItem(i))) => {
                     if let Some(pool) = pools.get(i).cloned() {
-                        self.run_zfs_import(pool);
+                        self.ask_zfs_import(pool);
                     }
                 }
                 _ => {
@@ -2599,6 +2667,7 @@ impl App {
             Mode::DropChoice { paths, dest } => self.handle_drop_key(key, paths, dest),
             Mode::ConfirmZfsExport { pool } => self.handle_zfs_confirm_key(key, pool),
             Mode::ZfsImportPicker { pools, selected } => self.handle_zfs_picker_key(key, pools, selected),
+            Mode::ConfirmZfsImport { pool, altroot } => self.handle_zfs_import_confirm_key(key, pool, altroot),
         }
         Action::None
     }
@@ -3042,6 +3111,33 @@ mod mouse_tests {
 
     fn index_of(app: &App, name: &str) -> usize {
         app.visible_entries().iter().position(|e| e.name == name).unwrap()
+    }
+
+    #[test]
+    fn pasted_fifos_are_dropped_and_payload_rejects_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("pipe");
+        crate::fs::safe::tests::mkfifo(&f);
+        let real = dir.path().join("real.txt");
+        std::fs::write(&real, b"x").unwrap();
+        let (kept, r) = check_pasted(vec![f.clone(), real.clone()], dir.path());
+        assert_eq!(kept, vec![real]);
+        assert!(r.is_ok());
+        let (kept, r) = check_pasted(vec![f.clone()], dir.path());
+        assert!(kept.is_empty() && r.is_err());
+        assert!(crate::mouse::validate_payload(&[f], dir.path()).unwrap_err().contains("not a regular"));
+    }
+
+    #[test]
+    fn scrollbar_drag_uses_entry_count_without_a_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        app.hits.push(Rect::new(30, 0, 1, 10), Target::Scrollbar(ScrollTarget::List));
+        app.scrollbar_to(9);
+        assert_eq!(app.cursor, app.listing.entries.len() - 1);
+        app.filter = "a".to_string();
+        app.scrollbar_to(9);
+        assert_eq!(app.cursor, app.visible_entries().len() - 1);
     }
 
     #[test]
@@ -4643,12 +4739,47 @@ mod mouse_tests {
         app.on_key(key(KeyCode::Down));
         app.status = None;
         app.on_key(key(KeyCode::Enter));
+        // Enter opens a confirmation; nothing runs until it is accepted.
+        let altroot = crate::core::zfs::default_altroot().unwrap();
+        assert!(matches!(&app.mode, Mode::ConfirmZfsImport { pool, altroot: a } if pool == "backup" && *a == altroot));
+        assert_eq!(r.calls.lock().unwrap().len(), 1, "only the listing ran");
+        app.on_key(key(KeyCode::Char('y')));
         assert!(matches!(app.mode, Mode::Normal));
         wait_bg(&mut app);
         let calls = r.calls.lock().unwrap().clone();
         assert_eq!(calls[0], vec!["import".to_string()]);
-        assert_eq!(calls[1], vec!["import".to_string(), "backup".to_string()]);
+        assert_eq!(
+            calls[1],
+            vec![
+                "import".to_string(),
+                "-R".to_string(),
+                altroot.to_str().unwrap().to_string(),
+                "-o".to_string(),
+                "mntopts=nosuid,nodev".to_string(),
+                "backup".to_string()
+            ]
+        );
         assert_eq!(app.status.as_ref().unwrap().text, "imported pool backup");
+    }
+
+    #[test]
+    fn import_confirmation_cancel_runs_nothing_and_names_pool_and_altroot() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Arc::new(FakeRunner::ok(""));
+        let mut app = zfs_app(&dir, r.clone());
+        app.mode = Mode::ZfsImportPicker { pools: vec!["tank".into()], selected: 0 };
+        app.on_key(key(KeyCode::Enter));
+        let (term, _) = draw_app(&mut app, 100, 30);
+        let screen: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("Import pool 'tank'?"));
+        assert!(screen.contains("nosuid and nodev"));
+        assert!(screen.contains("/run/media/"));
+        for k in [KeyCode::Esc, KeyCode::Char('n')] {
+            app.mode = Mode::ConfirmZfsImport { pool: "tank".into(), altroot: crate::core::zfs::default_altroot().unwrap() };
+            app.on_key(key(k));
+            assert!(matches!(app.mode, Mode::Normal));
+        }
+        assert!(r.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -4695,7 +4826,18 @@ mod mouse_tests {
             .find(|&(x, y)| app.hits.at(x, y) == Some(Target::PickerItem(1)))
             .unwrap();
         app.on_mouse(press(pos.0, pos.1));
+        assert!(matches!(&app.mode, Mode::ConfirmZfsImport { pool, .. } if pool == "backup"));
+        assert!(r.calls.lock().unwrap().is_empty());
+        let _ = draw_app(&mut app, 80, 24);
+        let ok = (0..80u16)
+            .flat_map(|x| (0..24u16).map(move |y| (x, y)))
+            .find(|&(x, y)| app.hits.at(x, y) == Some(Target::PopupButton(PopupBtn::Confirm)))
+            .unwrap();
+        app.on_mouse(press(ok.0, ok.1));
         wait_bg(&mut app);
-        assert_eq!(r.calls.lock().unwrap()[0], vec!["import".to_string(), "backup".to_string()]);
+        let call = r.calls.lock().unwrap()[0].clone();
+        assert_eq!(call[0], "import");
+        assert_eq!(call[1], "-R");
+        assert_eq!(call.last().unwrap(), "backup");
     }
 }

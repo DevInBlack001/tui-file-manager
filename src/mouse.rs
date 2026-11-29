@@ -140,9 +140,18 @@ pub fn dest_inside_payload(paths: &[PathBuf], dest: &Path) -> bool {
 /// payloads and on a worker thread for large ones.
 pub fn validate_payload(paths: &[PathBuf], dest: &Path) -> Result<(), String> {
     for p in paths {
-        if std::fs::symlink_metadata(p).is_err() {
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            return Err(format!("{} no longer exists", clip_label(&sanitize_label(&name), GHOST_MAX)));
+        let name = || {
+            let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            clip_label(&sanitize_label(&n), GHOST_MAX)
+        };
+        match std::fs::symlink_metadata(p) {
+            Err(_) => return Err(format!("{} no longer exists", name())),
+            Ok(m) => {
+                let t = m.file_type();
+                if !(t.is_file() || t.is_dir() || t.is_symlink()) {
+                    return Err(format!("{} is not a regular file or folder", name()));
+                }
+            }
         }
     }
     let cd = std::fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
