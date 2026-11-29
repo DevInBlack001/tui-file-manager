@@ -1,0 +1,260 @@
+#!/usr/bin/python3
+# fim-filemanager1 - D-Bus helper that lets other apps (browsers, chat
+# clients, "show in folder" buttons) open folders in fim through the
+# org.freedesktop.FileManager1 interface.
+#
+# It owns the well-known name on the session bus, serves ShowFolders,
+# ShowItems and ShowItemProperties, and opens a terminal running
+# `fim <path>` for each folder (or each item's parent) with
+# `xdg-terminal-exec`. It exits after a short idle period; D-Bus activation
+# starts it again on the next call.
+#
+# Everything arriving over D-Bus is untrusted. Each URI is validated by
+# `validate_uri` (file scheme only, local authority only, percent-decoded,
+# absolute, no control characters, bounded, must exist) before anything is
+# launched. Programs are started from argument lists with absolute resolved
+# binaries and never through a shell.
+
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import unquote_to_bytes
+
+BUS_NAME = "org.freedesktop.FileManager1"
+OBJECT_PATH = "/org/freedesktop/FileManager1"
+MAX_URIS = 16
+MAX_URI_LEN = 4096
+IDLE_SECONDS = 30
+
+INTROSPECTION_XML = """
+<node>
+  <interface name="org.freedesktop.FileManager1">
+    <method name="ShowFolders">
+      <arg type="as" name="URIs" direction="in"/>
+      <arg type="s" name="StartupId" direction="in"/>
+    </method>
+    <method name="ShowItems">
+      <arg type="as" name="URIs" direction="in"/>
+      <arg type="s" name="StartupId" direction="in"/>
+    </method>
+    <method name="ShowItemProperties">
+      <arg type="as" name="URIs" direction="in"/>
+      <arg type="s" name="StartupId" direction="in"/>
+    </method>
+  </interface>
+</node>
+"""
+
+
+class InvalidUri(ValueError):
+    """A URI that must not be acted on."""
+
+
+def _has_control(text):
+    return any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in text)
+
+
+def validate_uri(uri):
+    """Return the resolved absolute path a file:// URI names.
+
+    Raises InvalidUri unless the URI is a local file URI (empty or
+    "localhost" authority), holds no control characters before or after
+    percent-decoding, is at most MAX_URI_LEN characters, names an absolute
+    path, and the path exists as a directory or a regular file.
+    """
+    if not isinstance(uri, str):
+        raise InvalidUri("not a string")
+    if not uri or len(uri) > MAX_URI_LEN:
+        raise InvalidUri("bad length")
+    if _has_control(uri):
+        raise InvalidUri("control characters")
+    scheme, sep, rest = uri.partition(":")
+    if not sep or scheme.lower() != "file":
+        raise InvalidUri("only file:// URIs are accepted")
+    if not rest.startswith("//"):
+        raise InvalidUri("missing authority")
+    rest = rest[2:]
+    if "?" in rest or "#" in rest:
+        raise InvalidUri("query or fragment")
+    slash = rest.find("/")
+    if slash < 0:
+        raise InvalidUri("no path")
+    authority, raw_path = rest[:slash], rest[slash:]
+    if authority.lower() not in ("", "localhost"):
+        raise InvalidUri("non-local authority")
+    try:
+        path = unquote_to_bytes(raw_path).decode("utf-8")
+    except UnicodeDecodeError:
+        raise InvalidUri("path is not valid UTF-8")
+    if "\0" in path or _has_control(path):
+        raise InvalidUri("control characters in path")
+    if not path.startswith("/"):
+        raise InvalidUri("path is not absolute")
+    resolved = os.path.realpath(path)
+    try:
+        mode = os.stat(resolved).st_mode
+    except OSError:
+        raise InvalidUri("path does not exist")
+    if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+        raise InvalidUri("not a folder or regular file")
+    return resolved
+
+
+def validate_uris(uris):
+    """Validate a whole request: a list of at most MAX_URIS URIs, none empty."""
+    if not isinstance(uris, (list, tuple)):
+        raise InvalidUri("not a list")
+    if len(uris) > MAX_URIS:
+        raise InvalidUri("too many URIs (max %d)" % MAX_URIS)
+    return [validate_uri(u) for u in uris]
+
+
+def launch_targets(paths, folders_only=False):
+    """Paths to hand to fim, de-duplicated in order.
+
+    A folder opens as itself. A file is passed as-is so fim opens its parent
+    with the file focused. With folders_only a file becomes its parent.
+    """
+    out = []
+    for p in paths:
+        if folders_only and not os.path.isdir(p):
+            p = os.path.dirname(p)
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def _is_exec(path):
+    return os.path.isabs(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def resolve_terminal_exec(env=None):
+    env = os.environ if env is None else env
+    override = env.get("FIM_TERMINAL_EXEC")
+    if override:
+        return override if _is_exec(override) else None
+    for cand in ("/usr/bin/xdg-terminal-exec", "/usr/local/bin/xdg-terminal-exec",
+                 os.path.expanduser("~/.local/bin/xdg-terminal-exec")):
+        if _is_exec(cand):
+            return cand
+    found = shutil.which("xdg-terminal-exec")
+    return os.path.realpath(found) if found and _is_exec(os.path.realpath(found)) else None
+
+
+def resolve_fim(env=None):
+    env = os.environ if env is None else env
+    override = env.get("FIM_BIN")
+    if override:
+        return override if _is_exec(override) else None
+    here = os.path.dirname(os.path.realpath(__file__))
+    for cand in (os.path.join(here, "fim"), os.path.expanduser("~/.local/bin/fim"),
+                 "/usr/local/bin/fim", "/usr/bin/fim"):
+        if _is_exec(cand):
+            return cand
+    found = shutil.which("fim")
+    return os.path.realpath(found) if found and _is_exec(os.path.realpath(found)) else None
+
+
+def build_argv(terminal, fim, path):
+    return [terminal, fim, path]
+
+
+def _spawn(argv):
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    threading.Thread(target=proc.wait, daemon=True).start()
+
+
+def handle_request(method, uris, spawn=_spawn, env=None):
+    """Validate and act on one D-Bus call. Returns the argv lists started."""
+    paths = validate_uris(list(uris))
+    terminal = resolve_terminal_exec(env)
+    fim = resolve_fim(env)
+    if terminal is None:
+        raise RuntimeError("xdg-terminal-exec not found (set FIM_TERMINAL_EXEC to an absolute path)")
+    if fim is None:
+        raise RuntimeError("fim not found (set FIM_BIN to an absolute path)")
+    started = []
+    for target in launch_targets(paths, folders_only=(method == "ShowFolders")):
+        argv = build_argv(terminal, fim, target)
+        spawn(argv)
+        started.append(argv)
+    return started
+
+
+def _idle_seconds(env=None):
+    env = os.environ if env is None else env
+    try:
+        return max(1, min(300, int(env.get("FIM_FM1_IDLE_SECONDS", IDLE_SECONDS))))
+    except ValueError:
+        return IDLE_SECONDS
+
+
+def main():
+    import gi
+    gi.require_version("Gio", "2.0")
+    gi.require_version("GLib", "2.0")
+    from gi.repository import Gio, GLib
+
+    loop = GLib.MainLoop()
+    idle_limit = _idle_seconds()
+    state = {"last": time.monotonic(), "lost": False}
+    node = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)
+
+    def on_method(connection, sender, object_path, interface, method, params, invocation):
+        state["last"] = time.monotonic()
+        if method not in ("ShowFolders", "ShowItems", "ShowItemProperties"):
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", "unknown method")
+            return
+        try:
+            uris = params.unpack()[0]
+            handle_request(method, uris)
+        except InvalidUri as exc:
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.InvalidArgs", "rejected: %s" % exc)
+            return
+        except Exception as exc:  # launch failures are reported, never fatal
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.Failed", str(exc))
+            return
+        invocation.return_value(None)
+
+    def on_bus(connection, name):
+        connection.register_object(OBJECT_PATH, node.interfaces[0], on_method, None, None)
+
+    def on_lost(connection, name):
+        state["lost"] = True
+        loop.quit()
+
+    def check_idle():
+        if time.monotonic() - state["last"] >= idle_limit:
+            loop.quit()
+            return False
+        return True
+
+    Gio.bus_own_name(
+        Gio.BusType.SESSION,
+        BUS_NAME,
+        Gio.BusNameOwnerFlags.DO_NOT_QUEUE,
+        on_bus,
+        None,
+        on_lost,
+    )
+    GLib.timeout_add_seconds(1, check_idle)
+    loop.run()
+    if state["lost"]:
+        print("fim-filemanager1: could not own %s (another file manager is running)" % BUS_NAME, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

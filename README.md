@@ -61,6 +61,8 @@ cd tui-file-manager
 
 This builds a release binary, installs it to `$HOME/.local/bin/fim` (override with `INSTALL_DIR`), writes a default config at `$XDG_CONFIG_HOME/tui-fm/config.toml` if one doesn't already exist, and offers to install `ftctl` if it isn't found. Pass `--yes` (or `-y`) to skip all confirmation prompts.
 
+The installer also writes a desktop entry that handles folders, sets fim as the default `inode/directory` handler with `xdg-mime` (it prints what it changed), and installs the FileManager1 helper described in [Opening from other apps](#opening-from-other-apps). Re-running it rewrites a changed desktop entry and leaves identical files alone.
+
 To update later:
 
 ```sh
@@ -76,6 +78,8 @@ To remove fim (and optionally its config, state, and the `ftctl` plugin it insta
 ## Usage
 
 Run `fim` from any directory. Press `?` at any time for the full keybinding reference. `fim --version` prints the version; `fim --help` prints the flag summary.
+
+`fim <path>...` opens a folder, or a file's parent folder with that file focused. Plain paths and local `file://` URIs (percent-decoded) work; the first usable argument wins, and an unusable one is reported in the status bar while fim starts in the current directory.
 
 | Key | Action |
 |---|---|
@@ -133,6 +137,11 @@ Run `fim` from any directory. Press `?` at any time for the full keybinding refe
 | Drag a pane border | Resize the sidebar or preview (this session only) |
 | `Esc` during a drag | Cancel it |
 | Paste file paths (bracketed paste) | Drop popup for the current folder |
+
+## Opening from other apps
+
+- **Default folder handler.** `install.sh` (and the PKGBUILD's desktop entry) registers `fim.desktop` with `MimeType=inode/directory;` and `Exec=fim %U`, and runs `xdg-mime default fim.desktop inode/directory`. `xdg-open some/folder` and "open folder" buttons that use the MIME default then start fim in your terminal (the entry has `Terminal=true`).
+- **`org.freedesktop.FileManager1`.** Browsers and chat clients call this D-Bus interface for "Show in folder". `packaging/fim-filemanager1` (installed next to `fim`, or to `/usr/bin` by the package) owns the name on the session bus, implements `ShowFolders`, `ShowItems` and `ShowItemProperties`, and runs `xdg-terminal-exec fim <path>` for each folder or item. It is started on demand through a D-Bus activation file and exits after 30 seconds idle. It needs `python-gobject` and `xdg-terminal-exec`. `install.sh` never overwrites another file manager's `org.freedesktop.FileManager1.service`; it prints a notice and skips. Environment overrides: `FIM_TERMINAL_EXEC` and `FIM_BIN` (absolute, executable paths).
 
 ## Configuration
 

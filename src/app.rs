@@ -2131,6 +2131,36 @@ impl App {
         self.set_status(format!("layout: {}", self.config.ui.layout_mode.label()));
     }
 
+    /// Apply the command-line start plan: open the chosen folder, or the
+    /// parent of the chosen file with that file focused, and report any
+    /// arguments that could not be used.
+    pub fn apply_start(&mut self, plan: crate::startup::StartPlan) {
+        use crate::startup::StartTarget;
+        match plan.target {
+            Some(StartTarget::Dir(dir)) => self.enter_dir(dir),
+            Some(StartTarget::File { dir, name }) => {
+                let path = dir.join(&name);
+                self.enter_dir(dir);
+                let find = |app: &App| app.visible_entries().iter().position(|e| e.path == path);
+                let mut idx = find(self);
+                if idx.is_none() && !self.show_hidden {
+                    // A hidden file was asked for by name: show hidden files.
+                    self.show_hidden = true;
+                    self.reload_listing();
+                    idx = find(self);
+                }
+                if let Some(i) = idx {
+                    self.cursor = i;
+                    self.request_preview();
+                }
+            }
+            None => {}
+        }
+        if let Some(first) = plan.notices.first() {
+            self.set_error(first.clone());
+        }
+    }
+
     /// Change the item view size by `delta` steps (clamped), or reset it to
     /// the default when `delta` is `None`. Session-only.
     pub fn adjust_item_size(&mut self, delta: Option<i8>) {
@@ -3571,6 +3601,32 @@ mod mouse_tests {
         assert_ne!(app.hits.at(inner.x + 2, inner.y + 2), Some(Target::Row(1)));
         assert_eq!(app.hits.at(inner.x + 2, inner.y + 3), Some(Target::Row(1)));
         assert_eq!(app.hits.at(inner.x + 2, inner.y + 4), Some(Target::Row(2)));
+    }
+
+    #[test]
+    fn start_plan_focuses_the_file_and_reports_notices() {
+        use crate::startup::{StartPlan, StartTarget};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        std::fs::write(dir.path().join(".hidden"), b"x").unwrap();
+        let other = tempfile::tempdir().unwrap();
+        app.apply_start(StartPlan {
+            target: Some(StartTarget::Dir(other.path().to_path_buf())),
+            notices: vec![],
+        });
+        assert_eq!(app.cwd, other.path());
+        app.apply_start(StartPlan {
+            target: Some(StartTarget::File { dir: dir.path().to_path_buf(), name: "b.txt".into() }),
+            notices: vec!["cannot open x: no such file or folder".to_string()],
+        });
+        assert_eq!(app.cwd, dir.path());
+        assert_eq!(app.visible_entries()[app.cursor].name, "b.txt");
+        assert!(app.status.as_ref().unwrap().is_error);
+        app.apply_start(StartPlan {
+            target: Some(StartTarget::File { dir: dir.path().to_path_buf(), name: ".hidden".into() }),
+            notices: vec![],
+        });
+        assert_eq!(app.visible_entries()[app.cursor].name, ".hidden", "hidden files are revealed when asked for");
     }
 
     #[test]

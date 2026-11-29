@@ -5,6 +5,7 @@ pub mod fs;
 pub mod mouse;
 pub mod preview;
 pub mod sanitize;
+pub mod startup;
 pub mod theme;
 pub mod ui;
 
@@ -41,12 +42,22 @@ fn main() {
         return;
     }
 
+    let launch_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let plan = match startup::parse_args(&args, &launch_dir) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[fim] {e}; see 'fim --help'");
+            std::process::exit(2);
+        }
+    };
+
     install_panic_hook();
 
     let cfg = config::load_or_default();
     let xdg = fs::xdg::resolve();
 
     let mut app = App::new(cfg, xdg);
+    app.apply_start(plan);
 
     let mut terminal = match setup_terminal() {
         Ok(t) => t,
@@ -372,11 +383,19 @@ fn print_help() {
         env!("CARGO_PKG_VERSION")
     );
     println!();
-    println!("Usage: fim [OPTIONS]");
+    println!("Usage: fim [OPTIONS] [PATH|URI]...");
+    println!();
+    println!("Arguments:");
+    println!("  PATH|URI        A folder to open, or a file whose parent folder opens with the");
+    println!("                  file focused. Plain paths and local file:// URIs (percent-decoded)");
+    println!("                  work. The first usable one wins (up to {} are considered); an", startup::MAX_ARGS);
+    println!("                  unusable one is reported in the status bar and fim starts in the");
+    println!("                  current directory.");
     println!();
     println!("Options:");
     println!("  -V, --version   Print version and exit");
     println!("  -h, --help      Print this help and exit");
+    println!("  --              Treat the remaining arguments as paths");
     println!();
     println!("Run with no arguments to browse the current directory. Press ? inside fim for the full keybinding reference.");
 }

@@ -64,6 +64,36 @@ if [[ -f "${DESKTOP_FILE}" ]]; then
     fi
 fi
 
+# 1c. Remove the FileManager1 helper and its D-Bus service file, but only
+# the ones install.sh made: the service file must name this helper, so
+# another file manager's file is never touched.
+HELPER_NAME="${NAME}-filemanager1"
+HELPER_FILE="${INSTALL_DIR}/${HELPER_NAME}"
+DBUS_FILE="${XDG_DATA_HOME:-${HOME}/.local/share}/dbus-1/services/org.freedesktop.FileManager1.service"
+if [[ -f "${DBUS_FILE}" ]]; then
+    if grep -q "${HELPER_NAME}" "${DBUS_FILE}"; then
+        if ask_yn "Remove D-Bus service file ${DBUS_FILE}?"; then
+            rm -f "${DBUS_FILE}"
+            ok "Removed ${DBUS_FILE}"
+        else
+            info "Skipped removing the D-Bus service file"
+        fi
+    else
+        info "Leaving ${DBUS_FILE}: it belongs to another file manager"
+    fi
+fi
+if [[ -f "${HELPER_FILE}" ]]; then
+    if ask_yn "Remove FileManager1 helper at ${HELPER_FILE}?"; then
+        rm -f "${HELPER_FILE}"
+        ok "Removed ${HELPER_FILE}"
+    else
+        info "Skipped removing the FileManager1 helper"
+    fi
+fi
+if command -v xdg-mime &>/dev/null && [[ "$(xdg-mime query default inode/directory 2>/dev/null || true)" == "${NAME}.desktop" ]]; then
+    info "inode/directory still lists ${NAME}.desktop in mimeapps.list; it is ignored once the desktop entry is gone."
+fi
+
 # 2. Remove configuration
 if [[ -d "${CONFIG_DIR}" ]]; then
     info "Config directory found at ${CONFIG_DIR} with contents:"

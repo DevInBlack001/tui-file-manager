@@ -36,3 +36,4 @@ criterion/
 # Local brainstorming and design scratch (superpowers workflow)
 docs/superpowers/
 .superpowers/
+__pycache__/

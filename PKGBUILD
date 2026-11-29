@@ -19,6 +19,8 @@ optdepends=(
     'python-pywal: live theme colors on non-Omarchy systems'
     'gvfs: mount phones over MTP into the DEVICES sidebar section'
     'gvfs-mtp: mount phones over MTP into the DEVICES sidebar section'
+    'python-gobject: org.freedesktop.FileManager1 helper (open folders from browsers and other apps)'
+    'xdg-terminal-exec: terminal launcher used by the FileManager1 helper'
     'git: required by the separate ftctl/filetransferd plugin installer for copy/move support'
 )
 provides=('fim')
@@ -50,6 +52,10 @@ package() {
     install -Dm644 "README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
     install -Dm644 "CHANGELOG.md" "$pkgdir/usr/share/doc/$pkgname/CHANGELOG.md"
 
+    install -Dm755 "packaging/fim-filemanager1" "$pkgdir/usr/bin/fim-filemanager1"
+    install -Dm644 "packaging/org.freedesktop.FileManager1.service" \
+        "$pkgdir/usr/share/dbus-1/services/org.freedesktop.FileManager1.service"
+
     install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/fim.desktop" <<EOF
 [Desktop Entry]
 Type=Application
@@ -57,10 +63,11 @@ Name=fim
 GenericName=File Manager
 Comment=Keyboard-driven TUI file manager for Arch/Omarchy
 TryExec=fim
-Exec=fim
+Exec=fim %U
 Terminal=true
 Icon=system-file-manager
 Categories=System;FileManager;FileTools;ConsoleOnly;
+MimeType=inode/directory;
 Keywords=files;filemanager;terminal;tui;
 StartupNotify=false
 EOF

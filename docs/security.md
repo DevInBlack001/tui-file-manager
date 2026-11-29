@@ -150,6 +150,45 @@ with `sudo` resolved through `resolve_bin`.
   the tail of an early-terminated paste, it does not make fim immune to a
   terminal that delivers the tail later.
 
+## Command-Line Paths
+
+`startup.rs` treats every argument as untrusted. Arguments are capped at 16
+(first usable wins) and 4096 bytes, and rejected when they contain control
+characters, also after percent-decoding. `file://` URIs go through
+`mouse::parse_paste`, which decodes them and drops any URI whose authority is
+not empty or `localhost`; other schemes are rejected. The path is
+canonicalized (so no symlink remains) and must be a directory or a regular
+file; a file is probed with `fs::safe::open_regular`, so a FIFO or device
+named on the command line cannot block startup. Anything an argument
+contributes to the screen goes through `sanitize_display`.
+
+## D-Bus Surface (org.freedesktop.FileManager1)
+
+`packaging/fim-filemanager1` is the only D-Bus service fim ships. It owns
+`org.freedesktop.FileManager1` on the session bus (`DO_NOT_QUEUE`, so it never
+displaces another file manager) and implements `ShowFolders`, `ShowItems` and
+`ShowItemProperties`. Any process of the same user can call it, so each call is
+validated before anything runs (`validate_uri`, unit-tested in
+`packaging/test_fim_filemanager1.py`):
+
+- at most 16 URIs per call and 4096 characters per URI;
+- scheme `file` only, authority empty or `localhost` only, no query or
+  fragment;
+- control characters (C0, DEL, C1) rejected before and after percent-decoding;
+  the decoded path must be valid UTF-8 and absolute;
+- the path is resolved with `realpath` and must exist as a directory or a
+  regular file;
+- one bad URI rejects the whole call with `InvalidArgs` and nothing is
+  launched.
+
+Launching uses an argument list (`[xdg-terminal-exec, fim, path]`) through
+`subprocess.Popen` with no shell, null stdio and a new session. Both binaries
+are absolute paths: fixed locations first, then a `PATH` lookup that is
+resolved with `realpath` and checked executable. `FIM_TERMINAL_EXEC` and
+`FIM_BIN` override them and are accepted only when absolute and executable.
+The helper exits after 30 s idle. `install.sh` writes the activation file
+only when none exists or the existing one already names the helper.
+
 ## Transfers
 
 `core/transfer.rs` `validate_sources` runs before any `ftctl` spawn. It

@@ -12,6 +12,7 @@ src/
   main.rs       terminal setup, event loop, graphics sync, foreground programs
   app.rs        App state, Mode enum, Action enum, key and mouse handling
   mouse.rs      double-click tracker, drag state and threshold, drop payload checks, paste parsing
+  startup.rs    command-line path and file:// URI resolution
   ui/           ratatui drawing and the hit-map (hit.rs), no other state
   core/         domain logic: entries, listings, mounts, transfers, bookmarks
   fs/           filesystem and OS helpers: ops, trash, MIME, XDG, .desktop apps
@@ -22,9 +23,25 @@ src/
 
 ### main.rs
 
-Parses `--version` and `--help`, installs a panic hook that leaves raw mode
-and the alternate screen, loads the config and XDG dirs, builds `App`, then
+Parses `--version` and `--help`, resolves command-line paths with
+`startup::parse_args` (an unknown option exits with status 2), installs a
+panic hook that leaves raw mode and the alternate screen, loads the config and
+XDG dirs, builds `App`, applies the start plan with `App::apply_start`, then
 runs the loop in `run()`.
+
+`startup.rs` turns each argument (plain path or `file://` URI) into a
+`StartTarget`: a canonicalized directory, or a regular file's parent plus the
+file name to focus. The first usable argument wins, at most 16 are looked at,
+and unusable ones become status-bar notices.
+
+### Opening from other apps
+
+`packaging/fim-filemanager1` is a separate Python process, not part of the
+Rust binary. D-Bus activation (`org.freedesktop.FileManager1.service`) starts
+it when an app calls `ShowFolders`, `ShowItems` or `ShowItemProperties` on the
+session bus. For each validated URI it runs `xdg-terminal-exec fim <path>`
+and exits after 30 s without calls. The desktop entry (`MimeType=inode/directory;`,
+`Exec=fim %U`) covers `xdg-open` on folders.
 
 Setup enables the alternate screen, mouse capture and bracketed paste;
 restore and the panic hook undo all three.
