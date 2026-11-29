@@ -14,7 +14,7 @@ fim targets **Arch Linux and its derivatives**: Omarchy, EndeavourOS, Manjaro, C
 - **Copy/move/paste** goes through [`ftctl`/`filetransferd`](https://github.com/DevInBlack001/arch-transfer-manager), a standalone daemon (needing only `python3`, `rsync`, and `systemd --user`) that fim delegates to as a plain subprocess.
 - **XDG desktop entry / "Open With" app picker**: standard XDG mechanisms (`.desktop` files, `$XDG_DATA_DIRS`), generic across any Arch-based desktop.
 
-![fim browsing its own repository: sidebar with a real mounted device in the DEVICES section, Nerd Font type icons, live Omarchy theme, and the preview + stats panel](assets/screenshot.png)
+![fim 0.6.0: clickable toolbar and breadcrumb bar, rounded panels, sidebar with places and disks, file list with a selection bar, an image preview and the stats panel, in the live Omarchy theme](assets/screenshot.png)
 
 ## Features
 
