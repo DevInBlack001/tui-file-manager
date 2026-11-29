@@ -34,7 +34,7 @@ Five commits are pushed to `master` at the GitHub repo, from `3ad4aca` (the orig
 ## Known gaps
 
 - **Visual confirmation of real terminal graphics still depends on the user's own screen.** The graphics path is verified at the byte level: real Sixel DCS output was produced for a synthetic test image, correctly wrapped in tmux's passthrough escaping, with no panics or corruption around it. This sandbox cannot render a real terminal, so the actual on-screen appearance, sizing, and clearing behavior described above were confirmed only after the user reported and reproduced each issue on their own machine.
-- **Mouse is not wired up.** `BUILD_PLAN.md` mentions "or click" for sidebar jump; only the keyboard path (`1`-`9`) is implemented.
+- **Mouse support** arrived in 0.6.0 (see the changelog and [architecture.md](architecture.md)); this file otherwise describes the state at the original build.
 - **The transfer daemon (`ftctl`/`filetransferd`) appears to run with systemd `PrivateTmp`** or similar isolation: `ftctl enqueue` against a source under `/tmp` fails with "source does not exist" even though the file is genuinely there, while real jobs against `$HOME`/`/run/media/...` paths succeed. Test paste/copy/move against a real home-directory path.
 - **`config.toml`'s `[theme] source = "path"` variant** is wired up but has only been checked by reading the code; it still needs a live test with an actual custom theme file.
 

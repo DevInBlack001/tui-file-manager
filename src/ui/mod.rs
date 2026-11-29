@@ -243,7 +243,7 @@ fn render_trash(
             };
             let mark = if marked.contains(&i) { "*" } else { " " };
             let date = it.deleted_at.replace('T', " ");
-            let name = if it.is_dir { format!("{}/", it.original.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| it.name.clone())) } else { it.original.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| it.name.clone()) };
+            let name = it.original.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| it.name.clone());
             Line::from(Span::styled(format!("{mark} {date:<20} {name}"), style))
         })
         .collect();

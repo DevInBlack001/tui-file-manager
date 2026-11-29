@@ -262,15 +262,13 @@ impl Entry {
     }
 
     /// Display name with a suffix character:
-    ///   '/' for directories, '@' for valid symlinks, '!' for broken symlinks,
-    ///   no suffix for regular files.
+    ///   '@' for valid symlinks, '!' for broken symlinks, no suffix for
+    ///   directories (color and icon mark them) or regular files.
     pub fn display_name(&self) -> String {
         if self.is_broken_symlink {
             format!("{}!", self.name)
         } else if self.is_symlink {
             format!("{}@", self.name)
-        } else if self.is_dir {
-            format!("{}/", self.name)
         } else {
             self.name.clone()
         }

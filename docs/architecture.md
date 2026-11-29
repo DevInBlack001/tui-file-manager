@@ -10,8 +10,9 @@ lived thread and reports back over a channel.
 ```
 src/
   main.rs       terminal setup, event loop, graphics sync, foreground programs
-  app.rs        App state, Mode enum, Action enum, all key handling
-  ui/           ratatui drawing, no state of its own
+  app.rs        App state, Mode enum, Action enum, key and mouse handling
+  mouse.rs      double-click tracker, drag state and threshold, drop payload checks, paste parsing
+  ui/           ratatui drawing and the hit-map (hit.rs), no other state
   core/         domain logic: entries, listings, mounts, transfers, bookmarks
   fs/           filesystem and OS helpers: ops, trash, MIME, XDG, .desktop apps
   preview/      background preview renderer, one module per content kind
@@ -25,11 +26,26 @@ Parses `--version` and `--help`, installs a panic hook that leaves raw mode
 and the alternate screen, loads the config and XDG dirs, builds `App`, then
 runs the loop in `run()`.
 
-Each loop iteration calls `poll_preview`, `poll_background`, `expire_status`,
-`maybe_poll_job_status` and `maybe_poll_mounts` on `App`, draws a frame, calls
-`sync_preview_graphics`, then waits up to `POLL_INTERVAL` (150 ms) for an
-event. Only `Event::Key` and `Event::Resize` do anything. Mouse events fall
-into the `_ => {}` arm (see [known-gaps.md](known-gaps.md)).
+Setup enables the alternate screen, mouse capture and bracketed paste;
+restore and the panic hook undo all three.
+
+The loop is dirty-flag driven. Each turn calls `poll_preview`,
+`poll_background`, `expire_status`, `tick_drag`, `maybe_poll_job_status` and
+`maybe_poll_mounts` on `App`; anything that changed sets `App::needs_redraw`
+(through `mark_dirty`). A frame is drawn and `sync_preview_graphics` runs only
+when that flag is set. The turn then waits in `event::poll` for
+`App::next_deadline`: the time to the next due timer (mount, MTP and job polls,
+status expiry), 50 ms while a background result is outstanding, 16 ms during a
+drag animation, never longer than 5 s. An idle fim therefore wakes a few times
+a minute (see [performance.md](performance.md)).
+
+After the first event of a turn the loop drains what is already queued. Only
+the newest pointer move or drag is kept, so a burst of motion costs one
+handler call and one redraw. The drain stops after `DRAIN_BUDGET` (8 ms) and
+leaves the rest queued, so a flood of key presses (an unbracketed paste) cannot
+starve drawing. `Event::Key` and `Event::Paste` always mark the screen dirty;
+`Event::Mouse` is handled by `App::on_mouse`, which marks dirty only when the
+hovered target, a highlight or the drag ghost changed.
 
 `sync_preview_graphics` writes real Kitty or Sixel image bytes straight to the
 terminal at `app.preview_area` plus one cell (inside the border), bypassing
@@ -64,6 +80,10 @@ Vec<String>)`.
 | `Help` | Help overlay, any key closes it |
 | `OpenWithPicker { apps, selected }` | App list from `.desktop` files |
 | `Trash { items, selected, marked }` | Trash browser |
+| `ContextMenu { items, selected, at }` | Right-click menu anchored at a cell |
+| `DropChoice { paths, dest }` | Copy, Move or Cancel after a drop or a pasted path list |
+| `ConfirmZfsExport { pool }` | Confirm `zpool export` |
+| `ZfsImportPicker { pools, selected }` | Choose a pool to import |
 
 `on_key` ignores non press events, takes the current mode out with
 `std::mem::replace` (leaving `Normal`), and dispatches to a per mode handler.
@@ -71,13 +91,63 @@ A handler that stays in its mode puts the mode back. `Input` is the shared
 single line editor used by every text mode.
 
 Background results arrive as `BgMsg` values (`Jobs`, `Mounts`, `Mtp`,
-`Enqueued`, `Compressed`) through an mpsc channel that `poll_background`
-drains each frame.
+`Enqueued`, `Compressed`, `DropChecked`, ZFS results) through an mpsc channel
+that `poll_background` drains each turn.
+
+### Mouse, hit-map and drag state machine
+
+`draw` records every interactive rectangle into `App::hits` (`ui/hit.rs`), a
+`Vec<(Rect, Target)>` that is cleared and refilled each frame, with only the
+visible rows recorded. `Target` names what a region is: toolbar button,
+breadcrumb segment, file row, sidebar item, divider, scrollbar, context menu
+item, popup button, ZFS picker item, trash zone or blank list space. Mouse
+handling resolves a position with `HitMap::at` and never recomputes layout.
+When a region overlaps another the later entry wins, so overlays are pushed
+last.
+
+`App::on_mouse` ends any gesture on a button release first, hands events to the
+open overlay (context menu, drop choice, ZFS popups) when there is one, and
+otherwise routes by `Target`: click, double-click (`ClickTracker` in `mouse.rs`,
+same cell within 350 ms), wheel, right-click menu, scrollbar and toolbar clicks.
+
+Drag and drop is the `DragState` enum in `mouse.rs`:
+
+```
+Idle -> Pressed { origin, row }          left press on a file row
+Pressed -> Dragging { paths, hover }     pointer moved 2 or more cells
+Idle -> Band { anchor }                  left press on blank list space, then movement
+Idle -> Bookmark { from, hover }         press on a custom bookmark, then movement
+Idle -> Resize { which }                 left press on a divider
+any active state -> Idle                 release, Esc, a lost release (SGR Moved), or a new press
+```
+
+While `Dragging`, `hover` holds only a valid drop target (folder row, sidebar
+bookmark or device, breadcrumb segment, trash zone), and
+`mouse::validate_payload` rejects missing paths and a folder dropped into
+itself or a descendant (compared on canonical paths). Release over a valid
+folder target opens `Mode::DropChoice` (Copy, Move, Cancel); nothing is
+copied or moved without that choice. Release on the trash zone moves the
+payload to the freedesktop trash, which is recoverable. `Band` selects by screen rows and restores the
+earlier selection on cancel. `Resize` rewrites `sidebar_width_pct` or
+`preview_width_pct` in memory only (see [known-gaps.md](known-gaps.md)). A drag
+asks for redraws at about 60 frames per second and only when the hover target,
+ghost position or highlighted row changed.
+
+Terminals deliver an external drop (from a GUI file manager) as typed or
+pasted text. `Event::Paste` goes to `App::on_paste`, which in `Normal` mode
+runs `mouse::parse_paste` (absolute paths and `file://` URIs, percent decoded,
+capped in bytes and count), checks existence, and opens the same `DropChoice`
+into the current folder. More than 16 paths are checked on a background thread
+(`BgMsg::DropChecked`). In text prompts and search a paste is inserted as one
+line. Pastes during a drag are ignored.
 
 ### ui/
 
-Pure rendering from `&App`. `mod.rs` is the `draw` entry point (three panes,
-status bar, help overlay). `layout.rs` splits the area per `LayoutMode`.
+Pure rendering from `&App`. `mod.rs` is the `draw` entry point (toolbar,
+breadcrumb bar, three panes, scrollbars, pill status bar, help overlay, context
+menu, drop popups and the drag ghost, all coloured from `Theme`). `chrome.rs`
+holds the toolbar and breadcrumb pieces, `menu.rs` the context menu and popups,
+`hit.rs` the hit-map. `layout.rs` splits the area per `LayoutMode`.
 `sidebar.rs`, `filelist.rs` (list, compact, detailed, grid, tree and columns
 views), `preview.rs` (content plus stats pane), `disks.rs` (usage bars),
 `statusbar.rs` and `prompt.rs` (inline input line inside the status bar row)

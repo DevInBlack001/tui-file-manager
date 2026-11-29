@@ -4,11 +4,24 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.6.0] - 2026-11-29
 
 ### Added
 
+- GUI-style chrome drawn from the live theme: rounded panels, a clickable toolbar (back, forward, up, new folder, view, layout, theme), a breadcrumb bar, hover highlights, scrollbars and a pill-style status bar.
+- Mouse support: click, double-click, wheel scrolling, a right-click context menu (Open, Open with, Copy, Cut, Paste, Rename, Move to Trash, Properties, New Folder, Eject), and clickable breadcrumbs, sidebar items and scrollbars.
+- Drag and drop inside fim: drag entries onto a folder, breadcrumb segment, sidebar bookmark or device, or the trash zone. Folder drops ask Copy, Move or Cancel first. Custom bookmarks can be dragged to reorder (this session only).
+- Paste drops: file paths pasted from a GUI file manager (plain paths or `file://` URIs, through bracketed paste) offer Copy or Move into the current folder. Large pastes are checked on a background thread.
+- Rubber-band selection by dragging on blank list space (`Ctrl` adds to the selection).
+- Draggable pane dividers for the sidebar and preview (this session only).
 - ZFS support in the sidebar. Mounted ZFS datasets appear as devices. `E` (or the right-click Eject item) on one asks for confirmation, then runs `zpool export` on its pool in the background and reports when it is safe to unplug. `I` with the sidebar focused lists importable pools and imports the chosen one. Both go through `pkexec` so the desktop authentication prompt appears; `-f` is never used.
+- `docs/performance.md` with the measurements and the method to repeat them.
+
+### Changed
+
+- The main loop redraws only when something changed and sleeps until the next due timer, instead of drawing every 150 ms. Measured on release: 0.18 % CPU idle over 60 seconds (11 ticks) and 5.6 MB resident, against 1 to 2 percent CPU and 6 MB in v0.5.0.
+- Queued input is drained for at most 8 ms per loop turn, so a burst of key presses (an unbracketed paste) no longer freezes the screen until it has all been handled. Pointer motion bursts collapse into one update.
+- Directories no longer show a trailing `/` in the file list and the trash browser; color and icon mark them. Symlink (`@`) and broken symlink (`!`) suffixes stay.
 
 ## [0.5.0] - 2026-11-15
 

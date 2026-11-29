@@ -4,14 +4,15 @@ Limitations confirmed by reading the code or from testing against a real
 system. Items carried over from the historical [status.md](status.md) are
 marked.
 
-## Mouse Is Not Wired Up
+## Unbracketed Paste Runs as Keys
 
-fim has no mouse support. `src/main.rs` never enables mouse capture (it only
-calls `DisableMouseCapture` when restoring the terminal), the event loop
-matches `Event::Key` and `Event::Resize` and ignores everything else, and
-`src/app.rs` has no mouse handling. The "or click" wording for sidebar jumps
-in [build-plan.md](build-plan.md) was never implemented; the sidebar is
-reached by keyboard (`1` to `9`). Carried over from status.md.
+Terminals that do not wrap pastes in bracketed-paste markers deliver every
+pasted character as a key press, and each one runs its normal command (`h`,
+`l`, `Enter` and `a` all do real work). Pasting a long text that way keeps fim
+busy for as long as the commands take, though the screen now stays live (see
+[performance.md](performance.md)). fim enables bracketed paste at startup, and
+real terminal emulators honour it. Pasted file paths are only recognised as a
+drop when the terminal brackets the paste.
 
 ## Bookmark Reorder Is Not Persisted
 

@@ -11,6 +11,9 @@ see the top level [README](../README.md).
   reads and transfers safe, with the source file for each claim.
 - [testing.md](testing.md): build, lint and test commands, what the unit
   tests cover, and how to test the UI, `ftctl` and MTP by hand.
+- [performance.md](performance.md): idle CPU, memory, latency and flood
+  measurements with the method to repeat them.
+- [roadmap.md](roadmap.md): what shipped and what is planned.
 - [known-gaps.md](known-gaps.md): verified limitations and unfinished areas.
 - [terminal-graphics.md](terminal-graphics.md): why image previews are
   written outside ratatui's buffer and why no subprocess may query the
