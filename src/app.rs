@@ -1388,6 +1388,7 @@ impl App {
         const PASTE_LINE_MAX: usize = 4096;
         let line = |t: &str| -> String { t.chars().filter(|c| !c.is_control()).take(PASTE_LINE_MAX).collect() };
         match &mut self.mode {
+            Mode::Normal if self.drag.is_active() => return,
             Mode::Normal => {}
             Mode::Search => {
                 let room = PASTE_LINE_MAX.saturating_sub(self.filter.chars().count());
@@ -1411,7 +1412,7 @@ impl App {
             return;
         }
         let dest = self.cwd.clone();
-        if paths.len() > 64 {
+        if paths.len() > 16 {
             let tx = self.bg_tx.clone();
             self.tasks_running += 1;
             self.set_live(format!("checking {} items...", paths.len()));
@@ -3793,5 +3794,15 @@ mod mouse_tests {
         app.mode = Mode::Help;
         app.on_paste("/x".to_string());
         assert!(matches!(app.mode, Mode::Help));
+    }
+
+    #[test]
+    fn paste_during_drag_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = dnd_app(&dir);
+        start_drag_a(&mut app);
+        app.on_paste(dir.path().join("b.txt").to_string_lossy().into_owned());
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.drag.is_active());
     }
 }
