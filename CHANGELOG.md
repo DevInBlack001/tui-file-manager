@@ -4,7 +4,7 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.6.1] - 2026-11-29
 
 ### Added
 
@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The help overlay is paged and no longer closes on any key. `Esc`, `q`, `?` or `Ctrl+C` close it; `Left`/`Right`, `h`/`l`, `Tab`/`Shift+Tab` and `1`-`4` switch pages; `j`/`k`, the arrows, `PageUp`/`PageDown`, `Home`/`End` and the wheel scroll. Other keys are ignored.
 - Corrected help text: `l`/`Enter` on a file only shows a note, `Z` and `X` list the formats they handle.
+- Highlight colours keep a visible step from very dark themes. The derived hover, soft selection, cursor selection, pill and muted border colours are lifted toward the foreground until they clear a minimum luma step from the colour they sit on, so a near-black background (for example `#030318`) no longer makes the selection bar and panel edges vanish. Palettes that already have enough contrast are unchanged.
 
 ## [0.6.0] - 2026-11-29
 

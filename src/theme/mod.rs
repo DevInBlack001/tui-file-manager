@@ -36,16 +36,58 @@ impl Theme {
         // Hover is a faint lift from bg toward bg_lighter, the soft selection
         // a stronger one toward selection_bg; the cursor row keeps the full
         // selection_bg, so all three read as different steps.
+        //
+        // Very dark palettes (a near-black background with a lighter shade a
+        // few levels above it) make these steps vanish, so each derived colour
+        // is lifted toward the foreground until it clears a minimum luma step
+        // from the colour it sits on. Palettes that already have enough
+        // contrast are left untouched.
+        self.selection_bg = lift(self.bg, self.selection_bg, self.fg, MIN_SELECTION_STEP);
         self.hover_bg = blend(self.bg, self.bg_lighter, 40).unwrap_or(self.bg_lighter);
+        self.hover_bg = lift(self.bg, self.hover_bg, self.fg, MIN_HOVER_STEP);
         self.selection_soft = blend(self.bg, self.selection_bg, 75).unwrap_or(self.selection_bg);
-        self.border_muted = self.muted;
+        self.selection_soft = lift(self.bg, self.selection_soft, self.fg, MIN_SOFT_STEP);
+        self.border_muted = lift(self.bg, self.muted, self.fg, MIN_BORDER_STEP);
         // Pills sit on the status bar (bg_darker); keep them distinguishable.
         self.pill_bg = if self.bg_dark == self.bg_darker { self.bg_lighter } else { self.bg_dark };
+        self.pill_bg = lift(self.bg_darker, self.pill_bg, self.fg, MIN_PILL_STEP);
         // Hover rows sit on bg; keep the highlight visible.
         if self.hover_bg == self.bg {
             self.hover_bg = self.selection_bg;
         }
     }
+}
+
+/// Minimum luma steps (0..=255 scale) between a derived colour and the colour
+/// it sits on. Hover < soft selection < cursor selection keeps the three
+/// highlight levels readable as different steps.
+const MIN_HOVER_STEP: i32 = 14;
+const MIN_SOFT_STEP: i32 = 24;
+const MIN_SELECTION_STEP: i32 = 34;
+const MIN_PILL_STEP: i32 = 22;
+const MIN_BORDER_STEP: i32 = 90;
+
+fn luma(c: Color) -> Option<i32> {
+    let Color::Rgb(r, g, b) = c else { return None };
+    Some((r as i32 * 299 + g as i32 * 587 + b as i32 * 114) / 1000)
+}
+
+/// `cur` when it already differs from `base` by `min_step` luma; otherwise the
+/// first blend of `base` toward `toward` that does. Non-RGB colours are
+/// returned unchanged since their luma is unknown.
+fn lift(base: Color, cur: Color, toward: Color, min_step: i32) -> Color {
+    let (Some(lb), Some(lc)) = (luma(base), luma(cur)) else { return cur };
+    if (lc - lb).abs() >= min_step {
+        return cur;
+    }
+    for pct in (2..=100).step_by(2) {
+        if let Some(cand) = blend(cur, toward, pct) {
+            if luma(cand).is_some_and(|l| (l - lb).abs() >= min_step) {
+                return cand;
+            }
+        }
+    }
+    toward
 }
 
 /// Linear blend of two RGB colours: `pct` percent of the way from `a` to `b`.
@@ -159,9 +201,41 @@ mod tests {
         let t = fallback_theme();
         assert_ne!(t.hover_bg, t.bg);
         assert_ne!(t.selection_soft, t.bg);
-        assert_eq!(t.border_muted, t.muted);
+        assert_ne!(t.border_muted, t.bg);
         assert_ne!(t.pill_bg, t.bg_darker, "pill must differ from the status bar bg");
         assert_ne!(t.pill_bg, Color::Reset);
+    }
+
+    fn theme_from(colors: &str) -> Theme {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("colors.toml");
+        std::fs::write(&p, colors).unwrap();
+        aether::load_from_file(&p).unwrap()
+    }
+
+    const DEEP: &str = "background = \"#030318\"\ndark_background = \"#020212\"\ndarker_background = \"#02020c\"\nlighter_background = \"#1c1c2f\"\nselection = \"#1c1c2f\"\nmuted = \"#67686e\"\nforeground = \"#EEDFCA\"\naccent = \"#6b82b8\"\n";
+
+    fn step(a: Color, b: Color) -> i32 {
+        (luma(a).unwrap() - luma(b).unwrap()).abs()
+    }
+
+    #[test]
+    fn near_black_palette_gets_visible_highlight_steps() {
+        let t = theme_from(DEEP);
+        assert!(step(t.hover_bg, t.bg) >= MIN_HOVER_STEP, "hover");
+        assert!(step(t.selection_soft, t.bg) >= MIN_SOFT_STEP, "soft");
+        assert!(step(t.selection_bg, t.bg) >= MIN_SELECTION_STEP, "selection");
+        assert!(step(t.pill_bg, t.bg_darker) >= MIN_PILL_STEP, "pill");
+        assert!(step(t.border_muted, t.bg) >= MIN_BORDER_STEP, "border");
+        assert!(step(t.hover_bg, t.bg) < step(t.selection_soft, t.bg), "hover below soft");
+        assert!(step(t.selection_soft, t.bg) <= step(t.selection_bg, t.bg), "soft not above cursor");
+    }
+
+    #[test]
+    fn already_contrasty_colours_are_left_alone() {
+        let t = theme_from("background = \"#161a2b\"\ndark_background = \"#121524\"\ndarker_background = \"#0e101c\"\nlighter_background = \"#4a5078\"\nselection = \"#4a5078\"\nmuted = \"#c0c4d8\"\nforeground = \"#EEDFCA\"\naccent = \"#7f9ad6\"\n");
+        assert_eq!(t.border_muted, t.muted);
+        assert_eq!(t.selection_bg, Color::Rgb(0x4a, 0x50, 0x78));
     }
 
     #[test]
