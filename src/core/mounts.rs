@@ -61,12 +61,45 @@ pub fn all_real_mounts() -> Vec<RealMount> {
     mounts
 }
 
-/// ZFS pools mount at `/<pool>` by default, outside the conventional
-/// removable roots, so any ZFS mount counts as a device except the ones that
-/// hold the running system (exporting those would fail or hurt).
-fn is_exportable_zfs_mount(mountpoint: &str) -> bool {
-    const SYSTEM: &[&str] = &["/boot", "/usr", "/var", "/etc", "/nix", "/opt", "/srv", "/home"];
-    mountpoint != "/" && !SYSTEM.iter().any(|s| mountpoint == *s || mountpoint.starts_with(&format!("{s}/")))
+/// Mountpoints that hold the running system. Matched per path component
+/// (`/varnish` is not under `/var`).
+fn is_system_mountpoint(mountpoint: &str) -> bool {
+    const SYSTEM: &[&str] = &[
+        "/boot", "/usr", "/var", "/etc", "/nix", "/opt", "/srv", "/home", "/root", "/bin", "/sbin", "/lib", "/lib64",
+        "/run", "/snap", "/proc", "/sys", "/dev",
+    ];
+    if is_conventional_mount_root(mountpoint) {
+        return false;
+    }
+    let p = std::path::Path::new(mountpoint);
+    mountpoint == "/" || SYSTEM.iter().any(|s| p.starts_with(s))
+}
+
+/// Pools with at least one dataset mounted at a system path. Every dataset
+/// of such a pool is hidden and the pool can never be exported from fim.
+pub(crate) fn system_zfs_pools_from(content: &str) -> HashSet<String> {
+    let mut pools = HashSet::new();
+    for line in content.lines() {
+        let mut f = line.split_whitespace();
+        let (Some(dev), Some(mp), Some(fstype)) = (f.next(), f.next(), f.next()) else { continue };
+        if fstype == "zfs" && is_system_mountpoint(&unescape_octal(mp)) {
+            if let Some(pool) = crate::core::zfs::pool_from_dataset(&unescape_octal(dev)) {
+                pools.insert(pool.to_string());
+            }
+        }
+    }
+    pools
+}
+
+/// `system_zfs_pools_from` over the live `/proc/self/mounts`.
+pub fn system_zfs_pools() -> HashSet<String> {
+    read_capped("/proc/self/mounts", MAX_MOUNTS_BYTES).map(|c| system_zfs_pools_from(&c)).unwrap_or_default()
+}
+
+/// A ZFS source that is a snapshot, or a mountpoint inside `.zfs/snapshot`,
+/// is not a drive.
+fn is_zfs_snapshot(device: &str, mountpoint: &str) -> bool {
+    device.contains('@') || std::path::Path::new(mountpoint).components().any(|c| c.as_os_str() == ".zfs")
 }
 
 pub(crate) fn is_network_fstype(fstype: &str) -> bool {
@@ -209,7 +242,8 @@ fn gvfs_children_at(gvfs_dir: &std::path::Path) -> Vec<Bookmark> {
                 path,
                 is_recents: false,
                 icon: Some(icon),
-                disk_percent: None, zfs_dataset: None,
+                disk_percent: None,
+                zfs_dataset: None,
             })
         })
         .collect()
@@ -389,6 +423,7 @@ pub fn eject(path: &std::path::Path) -> Result<(), String> {
 /// real hardware or root.
 fn parse_mounts(content: &str) -> Vec<Bookmark> {
     let mut devices: Vec<Bookmark> = Vec::new();
+    let system_pools = system_zfs_pools_from(content);
     for line in content.lines() {
         let mut fields = line.split_whitespace();
         let Some(device) = fields.next() else { continue };
@@ -399,7 +434,15 @@ fn parse_mounts(content: &str) -> Vec<Bookmark> {
             continue;
         }
         let mountpoint = unescape_octal(raw_mountpoint);
-        let zfs = fstype == "zfs" && is_exportable_zfs_mount(&mountpoint);
+        let mut zfs = false;
+        if fstype == "zfs" {
+            let source = unescape_octal(device);
+            let pool = crate::core::zfs::pool_from_dataset(&source);
+            if is_zfs_snapshot(&source, &mountpoint) || pool.is_none_or(|p| system_pools.contains(p)) || is_system_mountpoint(&mountpoint) {
+                continue;
+            }
+            zfs = true;
+        }
         if !(zfs || is_network_fstype(fstype) || is_conventional_mount_root(&mountpoint)) {
             continue;
         }
@@ -530,6 +573,32 @@ overlay /var/lib/docker/overlay2/abc/merged overlay rw 0 0
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].zfs_dataset.as_deref(), Some("tank/media"));
         assert_eq!(devices[0].path, PathBuf::from("/tank/media"));
+    }
+
+    #[test]
+    fn zfs_mixed_pool_hides_every_dataset_and_flags_the_pool() {
+        let content = "\
+rpool/ROOT /  zfs rw 0 0
+rpool/data /data zfs rw 0 0
+tank/media /tank/media zfs rw 0 0
+";
+        let devices = parse_mounts(content);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].zfs_dataset.as_deref(), Some("tank/media"));
+        let sys = system_zfs_pools_from(content);
+        assert!(sys.contains("rpool") && !sys.contains("tank"));
+    }
+
+    #[test]
+    fn system_paths_match_components_not_prefixes() {
+        assert!(is_system_mountpoint("/root") && is_system_mountpoint("/lib64/x") && is_system_mountpoint("/run/user/1"));
+        assert!(!is_system_mountpoint("/varnish") && !is_system_mountpoint("/run/media/u/D"));
+    }
+
+    #[test]
+    fn zfs_snapshots_are_hidden() {
+        assert!(parse_mounts("tank/media@snap /mnt/snap zfs rw 0 0\n").is_empty());
+        assert!(parse_mounts("tank/media /tank/media/.zfs/snapshot/x zfs rw 0 0\n").is_empty());
     }
 
     #[test]

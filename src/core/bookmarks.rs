@@ -94,7 +94,8 @@ pub fn build(xdg: &XdgDirs, custom: &[CustomBookmark]) -> Bookmarks {
         exists: xdg.home.is_dir(),
         is_recents: false,
         icon: None,
-        disk_percent: None, zfs_dataset: None,
+        disk_percent: None,
+        zfs_dataset: None,
     });
 
     // Optional standard XDG directories.
@@ -115,7 +116,8 @@ pub fn build(xdg: &XdgDirs, custom: &[CustomBookmark]) -> Bookmarks {
                 exists,
                 is_recents: false,
                 icon: None,
-                disk_percent: None, zfs_dataset: None,
+                disk_percent: None,
+                zfs_dataset: None,
             });
         }
     }
@@ -128,7 +130,8 @@ pub fn build(xdg: &XdgDirs, custom: &[CustomBookmark]) -> Bookmarks {
         exists: true,
         is_recents: true,
         icon: None,
-        disk_percent: None, zfs_dataset: None,
+        disk_percent: None,
+        zfs_dataset: None,
     });
 
     // User custom bookmarks.
@@ -142,7 +145,8 @@ pub fn build(xdg: &XdgDirs, custom: &[CustomBookmark]) -> Bookmarks {
                 exists,
                 is_recents: false,
                 icon: None,
-                disk_percent: None, zfs_dataset: None,
+                disk_percent: None,
+                zfs_dataset: None,
             }
         })
         .collect();

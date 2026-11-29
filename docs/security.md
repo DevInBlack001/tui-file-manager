@@ -57,7 +57,17 @@ with `sudo` resolved through `resolve_bin`.
   stderr are each capped at 64 KiB (the rest is drained), at most 64 importable
   pools are listed, and error text is reduced to one clipped line without
   control characters. Authentication stays with the polkit agent; fim never
-  sees a password. Every export needs a confirmation popup.
+  sees a password. Every export needs a confirmation popup. The command runs
+  as `setsid -w pkexec ...` so pkexec has no controlling terminal and cannot
+  prompt on the TUI's `/dev/tty`; `setsid` is resolved like the other binaries
+  and a missing one is reported. Pools that hold a dataset at a system path
+  (`/`, `/usr`, `/var`, `/home` and similar, matched per path component) are
+  hidden from the device list entirely and refused for export.
+- **Importing untrusted pools.** `zpool import <pool>` mounts the pool's
+  datasets at the mountpoints the pool itself carries, as root, and fim passes
+  neither `-R` nor `-N` so that datasets mount normally. A pool from an
+  untrusted drive can therefore mount over paths it chooses. Only import pools
+  you trust.
 - **Resource contention.** Job polling reads the daemon socket directly rather
   than spawning `ftctl list`, so polling never starts the daemon or contends
   with it.

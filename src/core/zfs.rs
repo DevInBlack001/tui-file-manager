@@ -33,16 +33,17 @@ pub trait ZfsRunner: Send + Sync {
     fn run(&self, zpool_args: &[&str]) -> Result<CmdOutput, String>;
 }
 
-/// Real runner: `pkexec <abs zpool> <args>`.
+/// Real runner: `setsid -w pkexec <abs zpool> <args>`.
 pub struct PkexecRunner;
 
 impl ZfsRunner for PkexecRunner {
     fn run(&self, zpool_args: &[&str]) -> Result<CmdOutput, String> {
         let zpool = resolve_bin("zpool").ok_or_else(|| "zfs not installed".to_string())?;
         let pkexec = resolve_bin("pkexec").ok_or_else(|| "pkexec not found".to_string())?;
-        let mut child = Command::new(pkexec)
-            .arg(zpool)
-            .args(zpool_args)
+        let setsid = resolve_bin("setsid").ok_or_else(|| "setsid not found (needed to keep pkexec off the terminal)".to_string())?;
+        let argv = build_argv(&pkexec, &zpool, zpool_args);
+        let mut child = Command::new(setsid)
+            .args(argv)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -57,6 +58,15 @@ impl ZfsRunner for PkexecRunner {
             stderr: err.map(|h| h.join().unwrap_or_default()).unwrap_or_default(),
         })
     }
+}
+
+/// Arguments after `setsid`: `-w <pkexec> <zpool> <args...>`. setsid gives
+/// pkexec its own session, so it cannot fall back to the TUI's /dev/tty for a
+/// password prompt and uses the desktop authentication agent.
+pub fn build_argv(pkexec: &std::path::Path, zpool: &std::path::Path, zpool_args: &[&str]) -> Vec<std::ffi::OsString> {
+    let mut v: Vec<std::ffi::OsString> = vec!["-w".into(), pkexec.into(), zpool.into()];
+    v.extend(zpool_args.iter().map(std::ffi::OsString::from));
+    v
 }
 
 /// Read up to the cap on a thread, then discard the rest so the child never
@@ -206,6 +216,13 @@ pub mod tests {
         backup-2    DEGRADED
           sdc       ONLINE
 ";
+
+    #[test]
+    fn argv_runs_pkexec_in_its_own_session() {
+        let argv = build_argv(std::path::Path::new("/usr/bin/pkexec"), std::path::Path::new("/usr/bin/zpool"), &["export", "tank"]);
+        let s: Vec<&str> = argv.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(s, ["-w", "/usr/bin/pkexec", "/usr/bin/zpool", "export", "tank"]);
+    }
 
     #[test]
     fn pool_comes_from_text_before_first_slash() {

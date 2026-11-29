@@ -164,13 +164,20 @@ enum EjectRoute {
     Zfs(String),
     /// Everything else: `gio mount -u`.
     Gio,
+    /// The pool backs the running system; never exported.
+    Refused(String),
 }
 
-fn eject_route(bm: &Bookmark) -> EjectRoute {
+fn eject_route(bm: &Bookmark, system_pools: &HashSet<String>) -> EjectRoute {
     match bm.zfs_dataset.as_deref().and_then(crate::core::zfs::pool_from_dataset) {
+        Some(pool) if system_pools.contains(pool) => EjectRoute::Refused(pool.to_string()),
         Some(pool) => EjectRoute::Zfs(pool.to_string()),
         None => EjectRoute::Gio,
     }
+}
+
+fn system_pool_message(pool: &str) -> String {
+    format!("pool {pool} backs the running system and cannot be exported")
 }
 
 /// One entry of the right-click context menu.
@@ -722,7 +729,11 @@ impl App {
                             self.mode = Mode::ZfsImportPicker { pools, selected: 0 };
                             self.status = None;
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            if self.status.as_ref().is_some_and(|s| s.live) {
+                                self.status = None;
+                            }
+                        }
                         Err(e) => self.set_error(e),
                     }
                 }
@@ -1832,8 +1843,9 @@ impl App {
             return;
         }
         let Some(bm) = self.flattened_bookmarks().get(self.sidebar_cursor).map(|bm| (*bm).clone()) else { return };
-        match eject_route(&bm) {
+        match eject_route(&bm, &crate::core::mounts::system_zfs_pools()) {
             EjectRoute::Zfs(pool) => self.mode = Mode::ConfirmZfsExport { pool },
+            EjectRoute::Refused(pool) => self.set_error(system_pool_message(&pool)),
             EjectRoute::Gio => match crate::core::mounts::eject(&bm.path) {
                 Ok(()) => self.set_status(format!("ejecting {}...", bm.name)),
                 Err(e) => self.set_error(e),
@@ -1854,6 +1866,10 @@ impl App {
         self.hover = None;
         self.mark_dirty();
         if choice != PopupBtn::Confirm {
+            return;
+        }
+        if crate::core::mounts::system_zfs_pools().contains(&pool) {
+            self.set_error(system_pool_message(&pool));
             return;
         }
         let runner = Arc::clone(&self.zfs_runner);
@@ -4315,9 +4331,21 @@ mod mouse_tests {
     #[test]
     fn eject_route_by_fstype() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(eject_route(&zfs_bm(Some("tank/media"), "a", &dir)), EjectRoute::Zfs("tank".to_string()));
-        assert_eq!(eject_route(&zfs_bm(None, "a", &dir)), EjectRoute::Gio);
-        assert_eq!(eject_route(&zfs_bm(Some("-bad/x"), "a", &dir)), EjectRoute::Gio);
+        let none = HashSet::new();
+        assert_eq!(eject_route(&zfs_bm(Some("tank/media"), "a", &dir), &none), EjectRoute::Zfs("tank".to_string()));
+        assert_eq!(eject_route(&zfs_bm(None, "a", &dir), &none), EjectRoute::Gio);
+        assert_eq!(eject_route(&zfs_bm(Some("-bad/x"), "a", &dir), &none), EjectRoute::Gio);
+    }
+
+    #[test]
+    fn mixed_system_pool_is_hidden_and_eject_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = "rpool/ROOT / zfs rw 0 0\nrpool/data /data zfs rw 0 0\n";
+        assert!(crate::core::mounts::system_zfs_pools_from(content).contains("rpool"));
+        let sys = crate::core::mounts::system_zfs_pools_from(content);
+        let bm = zfs_bm(Some("rpool/data"), "data", &dir);
+        assert_eq!(eject_route(&bm, &sys), EjectRoute::Refused("rpool".to_string()));
+        assert!(system_pool_message("rpool").contains("backs the running system"));
     }
 
     #[test]
@@ -4402,10 +4430,10 @@ mod mouse_tests {
         let r = Arc::new(FakeRunner::ok(""));
         let mut app = zfs_app(&dir, r.clone());
         let find = |app: &App, b: PopupBtn| {
-            let rect = crate::ui::menu::drop_popup_rect(app.screen);
-            (0..app.screen.width)
-                .flat_map(|x| (0..app.screen.height).map(move |y| (x, y)))
-                .find(|&(x, y)| app.hits.at(x, y) == Some(Target::PopupButton(b)) && rect.width > 0)
+            let rect = crate::ui::menu::zfs_confirm_rect(app.screen);
+            (rect.x..rect.right())
+                .flat_map(|x| (rect.y..rect.bottom()).map(move |y| (x, y)))
+                .find(|&(x, y)| app.hits.at(x, y) == Some(Target::PopupButton(b)))
                 .unwrap()
         };
         app.mode = Mode::ConfirmZfsExport { pool: "tank".into() };
