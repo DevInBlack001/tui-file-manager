@@ -22,7 +22,14 @@ pub fn render_preview(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .title(" Preview ")
+        .title(if app.preview_zoom {
+            format!(
+                " {}  (Space or Esc closes, arrows browse) ",
+                app.focused_entry().map(|e| crate::sanitize::sanitize_display(&e.display_name())).unwrap_or_default()
+            )
+        } else {
+            " Preview ".to_string()
+        })
         .border_style(Style::default().fg(theme.border_muted))
         .style(Style::default().bg(theme.bg).fg(theme.fg));
     let inner = block.inner(area);

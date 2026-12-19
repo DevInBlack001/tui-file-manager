@@ -89,6 +89,45 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {
     }
 }
 
+/// The inactive pane of a split window: a plain list of its folder. Clicking
+/// a row focuses the pane.
+pub fn render_split(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitMap) {
+    let theme = &app.theme;
+    let Some(other) = app.split.as_ref() else { return };
+    let title = format!(" {} ", crate::sanitize::sanitize_display(&other.cwd.display().to_string()));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border_muted))
+        .title(Line::from(Span::styled(title, Style::default().fg(theme.muted))))
+        .style(Style::default().bg(theme.bg).fg(theme.fg));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let entries = &other.listing.entries;
+    if entries.is_empty() {
+        frame.render_widget(Paragraph::new(Line::from(Span::styled("(empty directory)", Style::default().fg(theme.muted)))), inner);
+        return;
+    }
+    let row_h = list_row_height(app.item_size);
+    let visible = (inner.height / row_h).max(1) as usize;
+    let (start, end) = scroll_window(other.cursor, entries.len(), visible);
+    for (i, entry) in entries[start..end].iter().enumerate() {
+        let y = i as u16 * row_h;
+        if y >= inner.height {
+            break;
+        }
+        let rect = Rect::new(inner.x, inner.y + y, inner.width, 1);
+        let idx = start + i;
+        hits.push(Rect::new(inner.x, inner.y + y, inner.width, row_h.min(inner.height - y)), Target::SplitRow(idx));
+        let mut style = Style::default().fg(entry_color(entry, theme));
+        if idx == other.cursor {
+            style = style.bg(theme.hover_bg);
+        }
+        let text = format!("   {}", display_with_icon(entry, app.config.ui.show_icons));
+        frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))).style(style), rect);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Shared: icon + color
 // ---------------------------------------------------------------------------
@@ -185,8 +224,9 @@ pub fn list_row_height(level: i8) -> u16 {
 /// above 0 (the icon block gets the extra rows).
 pub fn grid_cell_size(level: i8) -> (u16, u16) {
     let level = crate::config::clamp_item_size(level as i64);
-    let w = (GRID_CELL_WIDTH as i16 + 4 * level as i16) as u16;
-    (w, GRID_CELL_HEIGHT + level.max(0) as u16)
+    let w = (GRID_CELL_WIDTH as i16 + 4 * level as i16).max(12) as u16;
+    let h = (GRID_CELL_HEIGHT as i16 + 2 * level as i16).max(2) as u16;
+    (w, h)
 }
 
 /// Number of grid columns that fit `width` at a size level.
@@ -265,7 +305,7 @@ fn row_for_entry<'a>(
 ) -> Row<'a> {
     let RowState { is_cursor, is_selected, is_hovered } = state;
     let name_color = entry_color(entry, theme);
-    let marker = if is_selected { "\u{2713} " } else { "  " };
+    let marker = if is_selected { " \u{2713} " } else { "   " };
     let name_span = format!("{marker}{}", display_with_icon(entry, show_icons));
 
     let mut row_style = Style::default().fg(name_color);
@@ -296,8 +336,8 @@ fn row_for_entry<'a>(
 // Grid
 // ---------------------------------------------------------------------------
 
-const GRID_CELL_WIDTH: u16 = 20;
-const GRID_CELL_HEIGHT: u16 = 2;
+const GRID_CELL_WIDTH: u16 = 24;
+const GRID_CELL_HEIGHT: u16 = 6;
 
 fn render_grid(frame: &mut Frame, inner: Rect, app: &App, theme: &Theme, entries: &[&Entry], hits: &mut HitMap) {
     let (cell_w, cell_h) = grid_cell_size(app.item_size);
@@ -363,19 +403,67 @@ fn render_grid_cell(
         style = style.add_modifier(Modifier::ITALIC);
     }
 
-    let icon = if show_icons { icon_for(entry) } else { "" };
     let name = truncate_chars(&entry.display_name(), (area.width as usize).saturating_sub(1));
 
-    // The icon sits in the middle of the block above the name; extra height
-    // from a larger size level goes to that block.
+    // Everything above the name is the icon block. With room for it, the
+    // icon is drawn from box and block characters so it scales with the
+    // size level; in a tiny cell it falls back to the single glyph.
     let block = area.height.saturating_sub(1) as usize;
     let mut lines: Vec<Line> = Vec::with_capacity(area.height as usize);
-    for r in 0..block {
-        let text = if r == block.saturating_sub(1) / 2 { icon } else { "" };
-        lines.push(Line::from(Span::styled(text, style)));
+    let center = ratatui::layout::Alignment::Center;
+    if show_icons && block >= 3 {
+        for text in big_icon(entry, block, area.width as usize) {
+            lines.push(Line::from(Span::styled(text, style)).alignment(center));
+        }
+    } else {
+        let icon = if show_icons { icon_for(entry) } else { "" };
+        for r in 0..block {
+            let text = if r == block.saturating_sub(1) / 2 { icon } else { "" };
+            lines.push(Line::from(Span::styled(text, style)).alignment(center));
+        }
     }
-    lines.push(Line::from(Span::styled(name, style)));
+    lines.push(Line::from(Span::styled(name, style)).alignment(center));
     frame.render_widget(Paragraph::new(lines).style(style), area);
+}
+
+/// `rows` lines of a scalable icon: a solid folder, or a page outline that
+/// carries the file's extension. Width follows height (cells are about twice
+/// as tall as wide) and never exceeds `max_w - 2`.
+fn big_icon(entry: &Entry, rows: usize, max_w: usize) -> Vec<String> {
+    let w = (rows * 3 + 2).clamp(8, max_w.saturating_sub(2).max(8));
+    let mut out = Vec::with_capacity(rows);
+    if entry.is_dir {
+        let tab = (w / 3).max(3);
+        out.push(format!("{}{}", "\u{2584}".repeat(tab), " ".repeat(w - tab)));
+        for _ in 1..rows {
+            out.push("\u{2588}".repeat(w));
+        }
+        return out;
+    }
+    let pw = (rows * 2 + 2).clamp(8, w);
+    let ext: String = entry
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.chars().take(pw - 4).collect::<String>().to_uppercase())
+        .unwrap_or_default();
+    let ext = crate::sanitize::sanitize_display(&ext);
+    let mid = rows / 2;
+    for r in 0..rows {
+        let line = if r == 0 {
+            format!("\u{256d}{}\u{256e}", "\u{2500}".repeat(pw - 2))
+        } else if r == rows - 1 {
+            format!("\u{2570}{}\u{256f}", "\u{2500}".repeat(pw - 2))
+        } else if r == mid && !ext.is_empty() {
+            let n = ext.chars().count();
+            let left = (pw - 2 - n) / 2;
+            format!("\u{2502}{}{}{}\u{2502}", " ".repeat(left), ext, " ".repeat(pw - 2 - n - left))
+        } else {
+            format!("\u{2502}{}\u{2502}", " ".repeat(pw - 2))
+        };
+        out.push(line);
+    }
+    out
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {

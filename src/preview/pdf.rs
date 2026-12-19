@@ -16,6 +16,41 @@ pub fn missing_tool_message() -> String {
     "pdftotext not installed (package poppler) - cannot show PDF text".to_owned()
 }
 
+const PDFTOPPM_PATH: &str = "/usr/bin/pdftoppm";
+const PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Render page 1 as a picture through pdftoppm and the image renderer.
+/// `None` when pdftoppm is missing or fails, so the caller falls back to text.
+pub fn render_page(
+    path: &std::path::Path,
+    width: u16,
+    height: u16,
+    truecolor: bool,
+    graphics: Option<&str>,
+    passthrough: Option<&str>,
+) -> Option<crate::preview::PreviewContent> {
+    use crate::preview::video::{create_thumb_file, TempFileGuard};
+    if path.is_symlink() || !std::path::Path::new(PDFTOPPM_PATH).exists() {
+        return None;
+    }
+    let path_str = path.to_str()?;
+    let runtime = std::env::var("XDG_RUNTIME_DIR").ok().filter(|d| !d.is_empty())?;
+    let out = create_thumb_file(std::path::Path::new(&runtime)).ok()?;
+    let _guard = TempFileGuard::new(out.clone());
+    let root = out.with_extension("");
+    let px = (width as u32 * 10).clamp(600, 2000).to_string();
+    let mut cmd = std::process::Command::new(PDFTOPPM_PATH);
+    cmd.args(["-f", "1", "-l", "1", "-png", "-singlefile", "-scale-to", &px, path_str]).arg(&root);
+    let run = crate::preview::proc::run_capped(cmd, 1024, PAGE_TIMEOUT).ok()?;
+    if !run.success || std::fs::metadata(&out).map(|m| m.len() == 0).unwrap_or(true) {
+        return None;
+    }
+    match crate::preview::image::render(&out, width, height, truecolor, graphics, passthrough) {
+        crate::preview::PreviewContent::Unavailable(_) => None,
+        other => Some(other),
+    }
+}
+
 /// Render the first page of a PDF as plain text.
 ///
 /// If `/usr/bin/pdftotext` is absent, returns `Unavailable` with an install

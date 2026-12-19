@@ -26,7 +26,7 @@ pub use help::help_rect;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
-    let panes = layout::compute(
+    let mut panes = layout::compute(
         area,
         app.config.ui.sidebar_width_pct,
         app.config.ui.preview_width_pct,
@@ -34,6 +34,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.config.ui.toolbar,
     );
 
+    if app.preview_zoom {
+        panes.preview = layout::zoom_rect(&panes, area);
+        panes.sidebar = Rect::default();
+        panes.filelist = Rect::default();
+        panes.stats = Rect::default();
+    }
     app.preview_area = panes.preview;
     app.screen = area;
     app.sidebar_visible = panes.sidebar.width > 0 && panes.sidebar.height > 0;
@@ -45,13 +51,25 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if panes.sidebar.width > 0 && panes.sidebar.height > 0 {
         sidebar::render(frame, panes.sidebar, app, &mut hits);
     }
-    filelist::render(frame, panes.filelist, app, &mut hits);
-    if panes.preview.width > 0 && panes.preview.height > 0 {
+    if !app.preview_zoom {
+        filelist::render(frame, panes.filelist, app, &mut hits);
+    }
+    if app.split.is_some() && !app.preview_zoom && panes.preview.width > 0 {
+        let area = Rect::new(
+            panes.preview.x,
+            panes.preview.y,
+            panes.preview.width,
+            (panes.stats.y + panes.stats.height).max(panes.preview.y + panes.preview.height) - panes.preview.y,
+        );
+        filelist::render_split(frame, area, app, &mut hits);
+    } else if panes.preview.width > 0 && panes.preview.height > 0 {
         if app.config.ui.layout_mode == crate::config::LayoutMode::Disks {
             disks::render(frame, panes.preview, &app.theme);
         } else {
             preview::render_preview(frame, panes.preview, app);
-            preview::render_stats(frame, panes.stats, app);
+            if !app.preview_zoom {
+                preview::render_stats(frame, panes.stats, app);
+            }
         }
     }
     statusbar::render(frame, panes.status, app, &mut hits);
