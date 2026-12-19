@@ -10,7 +10,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `Space` opens the focused item's preview across the whole window (images, video thumbnails, text, PDF text, archives). Arrow keys browse neighbours; `Space`, `Esc` or `q` closes it.
 - Grid view draws scalable icons: a solid folder and a page outline labelled with the file extension. They grow with the size level.
-
 - Split window (`\`): a second folder in the preview's place. `w` or a click switches pane; copy or cut, then paste, moves files between them.
 - PDF previews render page 1 as a picture with `pdftoppm`; text via `pdftotext` remains the fallback.
 - Archive previews list the names inside zip, tar, 7z, rar, deb, rpm and similar files through `bsdtar`, without extracting.
