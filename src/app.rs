@@ -274,7 +274,22 @@ pub struct StatusMsg {
 // App
 // ---------------------------------------------------------------------------
 
+/// The inactive half of a split window. `w` swaps it with the live pane
+/// fields, so every existing action works on whichever pane has focus.
+pub struct PaneState {
+    pub cwd: PathBuf,
+    pub listing: Listing,
+    pub cursor: usize,
+    pub selected: HashSet<PathBuf>,
+    pub filter: String,
+    pub history: Vec<PathBuf>,
+    pub forward: Vec<PathBuf>,
+    pub viewing_recents: bool,
+}
+
 pub struct App {
+    /// Second pane of a split window (`\`); `None` when not split.
+    pub split: Option<PaneState>,
     pub config: Config,
     pub theme: Theme,
     pub xdg: XdgDirs,
@@ -333,6 +348,8 @@ pub struct App {
     pub preview_content: PreviewContent,
     preview_path: Option<PathBuf>,
     pub preview_area: Rect,
+    /// Space: the preview fills the whole body (no sidebar, list or stats).
+    pub preview_zoom: bool,
     /// Whole-terminal rect of the last drawn frame (overlay placement).
     pub screen: Rect,
     pub focused_mime: Option<String>,
@@ -475,6 +492,8 @@ impl App {
             preview_content: PreviewContent::Loading,
             preview_path: None,
             preview_area: Rect::new(0, 0, 40, 20),
+            preview_zoom: false,
+            split: None,
             screen: Rect::new(0, 0, 80, 24),
             focused_mime: None,
             focused_job: None,
@@ -532,6 +551,9 @@ impl App {
     /// caller can tell a genuinely new image apart from the same one still
     /// showing). `None` when the current preview isn't a graphics image.
     pub fn preview_graphics(&self) -> Option<(&std::path::Path, &[u8])> {
+        if self.split.is_some() {
+            return None;
+        }
         match (&self.preview_content, &self.preview_path) {
             (PreviewContent::RawGraphics(bytes), Some(path)) => Some((path.as_path(), bytes.as_slice())),
             _ => None,
@@ -883,6 +905,9 @@ impl App {
     /// Mouse handling: hover bookkeeping, left-click actions, wheel. Marks
     /// the screen dirty only when something visible changed.
     pub fn on_mouse(&mut self, ev: MouseEvent) -> Action {
+        if self.preview_zoom {
+            return Action::None;
+        }
         let prev_pos = self.mouse_pos;
         self.mouse_pos = (ev.column, ev.row);
         // Any release ends the gesture before anything else happens.
@@ -1558,6 +1583,12 @@ impl App {
         let Some(target) = target else { return };
         match target {
             Target::Row(i) => self.click_row(i, ev.modifiers, double),
+            Target::SplitRow(i) => {
+                self.swap_split_pane();
+                if i < self.visible_entries().len() {
+                    self.cursor = i;
+                }
+            }
             Target::SidebarItem(i) => {
                 self.sidebar_cursor = i;
                 self.jump_to_bookmark(i);
@@ -2103,6 +2134,9 @@ impl App {
             self.enter_recents_view();
         } else {
             self.reload_listing();
+        }
+        if self.split.is_some() {
+            self.refresh_split_listings();
         }
         self.set_status("refreshed".to_string());
     }
@@ -2716,6 +2750,10 @@ impl App {
         self.bm_press = None;
         self.band_press = None;
 
+        if self.preview_zoom && matches!(self.mode, Mode::Normal) {
+            return self.handle_zoom_key(key);
+        }
+
         let mode = std::mem::replace(&mut self.mode, Mode::Normal);
         match mode {
             Mode::Normal => return self.handle_normal_key(key),
@@ -2732,6 +2770,95 @@ impl App {
             Mode::ConfirmZfsExport { pool } => self.handle_zfs_confirm_key(key, pool),
             Mode::ZfsImportPicker { pools, selected } => self.handle_zfs_picker_key(key, pools, selected),
             Mode::ConfirmZfsImport { pool, altroot } => self.handle_zfs_import_confirm_key(key, pool, altroot),
+        }
+        Action::None
+    }
+
+    /// Panes as laid out for the current screen and config.
+    fn current_panes(&self) -> crate::ui::layout::Panes {
+        let ui = &self.config.ui;
+        crate::ui::layout::compute(self.screen, ui.sidebar_width_pct, ui.preview_width_pct, ui.layout_mode, ui.toolbar)
+    }
+
+    /// Space: show the focused entry's preview across the whole body, or
+    /// return to the normal layout.
+    fn toggle_preview_zoom(&mut self) {
+        if self.preview_zoom {
+            self.preview_zoom = false;
+            self.preview_area = self.current_panes().preview;
+        } else {
+            if self.focused_entry().is_none() {
+                return;
+            }
+            self.preview_zoom = true;
+            self.preview_area = crate::ui::layout::zoom_rect(&self.current_panes(), self.screen);
+        }
+        self.request_preview();
+    }
+
+    /// `\`: split the window into two panes, or close the second one.
+    fn toggle_split(&mut self) {
+        if self.split.take().is_some() {
+            self.set_status("split closed".to_string());
+        } else {
+            let listing = crate::core::read_dir(&self.cwd, self.show_hidden, self.sort_key, self.sort_reverse);
+            self.split = Some(PaneState {
+                cwd: self.cwd.clone(),
+                listing,
+                cursor: self.cursor,
+                selected: HashSet::new(),
+                filter: String::new(),
+                history: Vec::new(),
+                forward: Vec::new(),
+                viewing_recents: false,
+            });
+            self.set_status("split: w switches pane, c/x then p moves files across".to_string());
+        }
+        self.request_preview();
+    }
+
+    /// `w`: focus the other pane. The pane losing focus keeps its place; the
+    /// one gaining it is re-read so changes made meanwhile show up.
+    fn swap_split_pane(&mut self) {
+        let Some(other) = self.split.as_mut() else { return };
+        std::mem::swap(&mut self.cwd, &mut other.cwd);
+        std::mem::swap(&mut self.listing, &mut other.listing);
+        std::mem::swap(&mut self.cursor, &mut other.cursor);
+        std::mem::swap(&mut self.selected, &mut other.selected);
+        std::mem::swap(&mut self.filter, &mut other.filter);
+        std::mem::swap(&mut self.history, &mut other.history);
+        std::mem::swap(&mut self.forward, &mut other.forward);
+        std::mem::swap(&mut self.viewing_recents, &mut other.viewing_recents);
+        self.refresh_split_listings();
+    }
+
+    /// Re-read both panes, keeping each cursor.
+    fn refresh_split_listings(&mut self) {
+        let cursor = self.cursor;
+        if !self.viewing_recents {
+            self.reload_listing();
+            self.cursor = cursor;
+            self.clamp_cursor();
+        }
+        let (hidden, key, rev) = (self.show_hidden, self.sort_key, self.sort_reverse);
+        if let Some(o) = self.split.as_mut() {
+            if !o.viewing_recents {
+                o.listing = crate::core::read_dir(&o.cwd, hidden, key, rev);
+                o.cursor = o.cursor.min(o.listing.entries.len().saturating_sub(1));
+            }
+        }
+    }
+
+    fn handle_zoom_key(&mut self, key: KeyEvent) -> Action {
+        match key.code {
+            KeyCode::Char(' ') | KeyCode::Esc | KeyCode::Char('q') => self.toggle_preview_zoom(),
+            KeyCode::Char('j') | KeyCode::Down | KeyCode::Right | KeyCode::Char('l') => self.move_cursor(1),
+            KeyCode::Char('k') | KeyCode::Up | KeyCode::Left | KeyCode::Char('h') => self.move_cursor(-1),
+            KeyCode::Enter => {
+                self.toggle_preview_zoom();
+                return self.handle_normal_key(key);
+            }
+            _ => {}
         }
         Action::None
     }
@@ -2786,7 +2913,10 @@ impl App {
             KeyCode::Char('e') => return self.open_editor(),
             KeyCode::Char('o') => self.open_xdg(),
             KeyCode::Char('R') | KeyCode::F(5) => self.refresh(),
-            KeyCode::Char(' ') => self.toggle_selection(),
+            KeyCode::Char(' ') => self.toggle_preview_zoom(),
+            KeyCode::Char('m') => self.toggle_selection(),
+            KeyCode::Char('\\') => self.toggle_split(),
+            KeyCode::Char('w') if self.split.is_some() => self.swap_split_pane(),
             KeyCode::Char('a') => self.select_all_visible(),
             KeyCode::Esc => {
                 if self.sidebar_focused { self.sidebar_focused = false } else { self.clear_selection() }
@@ -3230,7 +3360,10 @@ mod mouse_tests {
         for n in ["a.txt", "b.txt", "c.txt"] {
             std::fs::write(dir.path().join(n), b"x").unwrap();
         }
-        let mut app = App::new(Config::default(), crate::fs::xdg::resolve());
+        let mut cfg = Config::default();
+        cfg.ui.view_mode = crate::config::ViewMode::List;
+        cfg.ui.item_size = 0;
+        let mut app = App::new(cfg, crate::fs::xdg::resolve());
         app.recents = Recents::at(50, dir.path().join("state").join("recents.json"));
         app.cwd = dir.path().to_path_buf();
         app.reload_listing();
@@ -3651,12 +3784,13 @@ mod mouse_tests {
         let mut app = fresh_hits_app(&dir);
         app.config.ui.view_mode = crate::config::ViewMode::Grid;
         let (_t, inner) = draw_app(&mut app, 160, 40);
-        let cols = (inner.width / 20).max(1);
+        let (cw, ch) = crate::ui::filelist::grid_cell_size(0);
+        let cols = (inner.width / cw).max(1);
         for k in 0..app.visible_entries().len() as u16 {
-            let x = inner.x + (k % cols) * 20;
-            let y = inner.y + (k / cols) * 2;
+            let x = inner.x + (k % cols) * cw;
+            let y = inner.y + (k / cols) * ch;
             assert_eq!(app.hits.at(x + 1, y), Some(Target::Row(k as usize)), "cell {k} top");
-            assert_eq!(app.hits.at(x + 1, y + 1), Some(Target::Row(k as usize)), "cell {k} name row");
+            assert_eq!(app.hits.at(x + 1, y + ch - 1), Some(Target::Row(k as usize)), "cell {k} name row");
         }
     }
 
@@ -3707,11 +3841,11 @@ mod mouse_tests {
     #[test]
     fn grid_columns_per_level() {
         use crate::ui::filelist::{grid_cell_size, grid_cols};
-        assert_eq!(grid_cell_size(0), (20, 2));
-        assert_eq!(grid_cell_size(-2), (12, 2));
-        assert_eq!(grid_cell_size(3), (32, 5));
-        assert_eq!(grid_cols(120, 0), 6);
-        assert_eq!(grid_cols(120, -2), 10);
+        assert_eq!(grid_cell_size(0), (24, 6));
+        assert_eq!(grid_cell_size(-2), (16, 2));
+        assert_eq!(grid_cell_size(3), (36, 12));
+        assert_eq!(grid_cols(120, 0), 5);
+        assert_eq!(grid_cols(120, -2), 7);
         assert_eq!(grid_cols(120, 3), 3);
         assert_eq!(grid_cols(5, 3), 1, "never zero columns");
     }

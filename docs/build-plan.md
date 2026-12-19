@@ -104,7 +104,7 @@ A keyboard-driven, terminal-native file manager for Arch-based systems (Omarchy 
 
 | Action | Key |
 |---|---|
-| Toggle single selection | `Space` |
+| Toggle single selection | `m` |
 | Select all visible | `a` |
 | Clear selection | `Escape` |
 | Copy selection to clipboard | `c` |

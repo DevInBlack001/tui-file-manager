@@ -42,6 +42,8 @@ pub enum Target {
     Toolbar(ToolbarBtn),
     Crumb(usize),
     Row(usize),
+    /// A row of the inactive pane while the window is split.
+    SplitRow(usize),
     SidebarItem(usize),
     Divider(Divider),
     MenuItem(usize),

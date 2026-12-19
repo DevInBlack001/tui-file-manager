@@ -166,7 +166,7 @@ fn random_hex16() -> String {
 
 /// Create a fresh `fim-thumb-<random>.png` in `dir` with O_EXCL and mode
 /// 0600, retrying on a name collision.
-fn create_thumb_file(dir: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+pub(crate) fn create_thumb_file(dir: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut last = None;
     for _ in 0..16 {
@@ -187,12 +187,12 @@ fn create_thumb_file(dir: &std::path::Path) -> std::io::Result<std::path::PathBu
 }
 
 /// RAII guard that removes a temp file when dropped.
-struct TempFileGuard {
+pub(crate) struct TempFileGuard {
     path: std::path::PathBuf,
 }
 
 impl TempFileGuard {
-    fn new(path: std::path::PathBuf) -> Self {
+    pub(crate) fn new(path: std::path::PathBuf) -> Self {
         Self { path }
     }
 }

@@ -1,6 +1,8 @@
+pub mod archive;
 pub mod directory;
 pub mod glyph;
 pub mod image;
+pub mod markdown;
 pub mod pdf;
 pub mod proc;
 pub mod text;
@@ -382,6 +384,14 @@ fn render_with_mime(
         .unwrap_or_default();
     // Ambiguous extensions are decided by content, not by name.
     let ambiguous_text = AMBIGUOUS_EXTENSIONS.contains(&ext.as_str()) && text::sniff_is_text(path);
+    if archive::is_listable_ext(&ext) {
+        if let Some(listing) = archive::render(path) {
+            return listing;
+        }
+    }
+    if markdown::is_markdown_ext(&ext) && !text::looks_binary(path) {
+        return markdown::render(path, req.max_text_lines);
+    }
     if !ambiguous_text {
         if let Some(g) = extension_glyph(&ext) {
             return with_size(g, path);
@@ -427,7 +437,8 @@ fn render_with_mime(
     } else if crate::fs::mime::is_video(mime) && req.video_thumbs {
         video::render(path, req.width, req.height, truecolor, graphics, passthrough)
     } else if crate::fs::mime::is_pdf(mime) {
-        pdf::render(path, req.max_text_lines)
+        pdf::render_page(path, req.width, req.height, truecolor, graphics, passthrough)
+            .unwrap_or_else(|| pdf::render(path, req.max_text_lines))
     } else if ext.is_empty() && is_elf_file(path) {
         with_size(glyph::executable(), path)
     } else {

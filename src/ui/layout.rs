@@ -127,6 +127,13 @@ pub fn compute(
     Panes { toolbar, crumbs, sidebar, filelist, preview: preview_top, stats, status }
 }
 
+/// The preview's rect while zoomed: the full width of the screen across the
+/// whole body (the rows the file list uses).
+pub fn zoom_rect(panes: &Panes, screen: Rect) -> Rect {
+    let y = panes.filelist.y.min(panes.sidebar.y);
+    Rect::new(screen.x, y, screen.width, panes.status.y.saturating_sub(y))
+}
+
 /// Sidebar share limits for a drag, in percent.
 pub const SIDEBAR_PCT_RANGE: (u8, u8) = (10, 60);
 /// Preview share limits for a drag, in percent.

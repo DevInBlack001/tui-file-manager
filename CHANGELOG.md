@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- `Space` opens the focused item's preview across the whole window (images, video thumbnails, text, PDF text, archives). Arrow keys browse neighbours; `Space`, `Esc` or `q` closes it.
+- Grid view draws scalable icons: a solid folder and a page outline labelled with the file extension. They grow with the size level.
+
+- Split window (`\`): a second folder in the preview's place. `w` or a click switches pane; copy or cut, then paste, moves files between them.
+- PDF previews render page 1 as a picture with `pdftoppm`; text via `pdftotext` remains the fallback.
+- Archive previews list the names inside zip, tar, 7z, rar, deb, rpm and similar files through `bsdtar`, without extracting.
+- Markdown previews render headings, lists, quotes, code and links using only terminal attributes, so the theme supplies the colours.
+
+### Changed
+
+- New default look, inspired by Omarchy's Files: columns view with a preview, roomier rows (size level 1) and larger grid cells. Existing `config.toml` values still win.
+- Selection toggle moved from `Space` to `m`.
+
 ## [0.6.1] - 2026-11-29
 
 ### Added

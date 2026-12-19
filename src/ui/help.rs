@@ -83,7 +83,10 @@ const KEYS: &[Section] = &[
         title: "Selection and clipboard",
         kind: Kind::Keys,
         rows: &[
-            ("Space", "toggle the focused item in the selection"),
+            ("Space", "full-size preview of the focused item (arrows browse, Space or Esc closes)"),
+            ("m", "toggle the focused item in the selection"),
+            ("\\", "split the window in two (again to close); w switches pane"),
+            ("w", "focus the other pane while split"),
             ("a", "select everything visible"),
             ("Esc", "clear the selection (or leave the sidebar)"),
             ("c / x / p", "copy / cut / paste into this folder (via ftctl)"),
@@ -683,7 +686,7 @@ mod tests {
         let docs = documented_keys();
         for k in [
             "X", "Z", "E", "I", "+", "-", "F5", "Ctrl+0", "b", "T", "P", "L", "u", "O", ".", "s", "S", "v", "z", "R", "?", "1-9", "=",
-            "j", "k", "l", "h", "Enter", "Backspace", "~", "g", "/", "e", "o", "Tab", "Space", "a", "Esc", "c", "x", "p", "d", "D", "r",
+            "j", "k", "l", "h", "Enter", "Backspace", "~", "g", "/", "e", "o", "Tab", "Space", "m", "\\", "w", "a", "Esc", "c", "x", "p", "d", "D", "r",
             "n", "t", "q", "Ctrl+C", "Down", "Up",
         ] {
             assert!(docs.iter().any(|d| d == k), "key {k} missing from help page 1");

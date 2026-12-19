@@ -211,9 +211,9 @@ impl Default for UiConfig {
             layout_mode:         LayoutMode::Left,
             sidebar_row_spacing: 1,
             show_icons:          true,
-            view_mode:           ViewMode::List,
+            view_mode:           ViewMode::Columns,
             toolbar:             true,
-            item_size:           0,
+            item_size:           1,
         }
     }
 }
@@ -365,7 +365,7 @@ sidebar_row_spacing = 1         # blank rows between sidebar entries
 show_icons          = true
 view_mode           = "list"    # list | compact | detailed | grid | tree | columns
 toolbar             = true      # toolbar + breadcrumb rows (auto-hidden on small terminals)
-item_size           = 0         # item view size, -2 to 3 (+/- and Ctrl+wheel adjust it live)
+item_size           = 1         # item view size, -2 to 3 (+/- and Ctrl+wheel adjust it live)
 
 [preview]
 enabled          = true
@@ -488,6 +488,6 @@ mod tests {
         assert_eq!(cfg.ui.item_size, 2);
         let cfg: Config = toml::from_str("[ui]\nitem_size = 400\n").unwrap();
         assert_eq!(clamp_item_size(cfg.ui.item_size), ITEM_SIZE_MAX);
-        assert_eq!(Config::default().ui.item_size, 0);
+        assert_eq!(Config::default().ui.item_size, 1);
     }
 }
