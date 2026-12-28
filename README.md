@@ -116,7 +116,7 @@ Run `fim` from any directory. Press `?` at any time for the in-app help, a paged
 | `P` | Show clipboard contents |
 | `d` | Trash |
 | `D` | Permanent delete (typed confirmation) |
-| `T` | Browse trash (`Space` mark, `Enter`/`r` restore) |
+| `T` | Browse trash (`Space` mark, `Enter`/`r` restore, `x`/`Delete` permanently delete, `E` empty the trash; deletes ask `y/N`) |
 | `Z` | Compress selection (`.tar.gz` default; `.zip`, `.tar`, `.tar.xz`, `.tar.zst` by extension), with live progress via `ftctl` |
 | `X` | Extract the focused archive into a folder named after it (never overwrites), with live progress |
 | `r` | Rename (`Left`/`Right`/`Home`/`End`/`Delete` edit in place) |

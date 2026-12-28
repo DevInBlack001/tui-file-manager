@@ -179,6 +179,33 @@ pub fn restore_in(root: &Path, item: &TrashItem) -> OpResult {
     OpResult::Ok(format!("restored '{}'", dest.display()))
 }
 
+/// Permanently delete `item` from the trash.
+pub fn purge(item: &TrashItem) -> OpResult {
+    match trash_root() {
+        Some(root) => purge_in(&root, item),
+        None => OpResult::Err("trash directory not found".to_string()),
+    }
+}
+
+pub fn purge_in(root: &Path, item: &TrashItem) -> OpResult {
+    if item.name.is_empty() || item.name.contains('/') || item.name == "." || item.name == ".." {
+        return OpResult::Err("invalid trash entry name".to_string());
+    }
+    let src = root.join("files").join(&item.name);
+    let info = root.join("info").join(format!("{}.trashinfo", item.name));
+    // symlink_metadata: a trashed symlink is unlinked, never followed.
+    let meta = match src.symlink_metadata() {
+        Ok(m) => m,
+        Err(_) => return OpResult::NotFound,
+    };
+    let res = if meta.is_dir() { std::fs::remove_dir_all(&src) } else { std::fs::remove_file(&src) };
+    if let Err(e) = res {
+        return map_err("delete failed", e);
+    }
+    let _ = std::fs::remove_file(&info);
+    OpResult::Ok(format!("deleted '{}'", item.name))
+}
+
 fn map_err(ctx: &str, e: std::io::Error) -> OpResult {
     match e.kind() {
         std::io::ErrorKind::PermissionDenied => OpResult::PermissionDenied,
@@ -239,6 +266,44 @@ mod tests {
         let item = list_in(&root).unwrap().remove(0);
         assert!(matches!(restore_in(&root, &item), OpResult::Err(_)));
         assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn purge_removes_file_dir_and_info() {
+        let t = fixture();
+        let root = t.path().join("Trash");
+        put(&t, "f.txt", Path::new("/home/u/f.txt"), "2026-01-01T00:00:00");
+        std::fs::create_dir_all(root.join("files/d/sub")).unwrap();
+        std::fs::write(root.join("files/d/sub/x"), b"x").unwrap();
+        std::fs::write(root.join("info/d.trashinfo"), "[Trash Info]\nPath=/home/u/d\nDeletionDate=2026-01-02T00:00:00\n").unwrap();
+        for item in list_in(&root).unwrap() {
+            assert!(matches!(purge_in(&root, &item), OpResult::Ok(_)));
+        }
+        assert!(list_in(&root).unwrap().is_empty());
+        assert!(!root.join("files/d").exists() && !root.join("files/f.txt").exists());
+    }
+
+    #[test]
+    fn purge_unlinks_symlink_without_touching_target() {
+        let t = fixture();
+        let root = t.path().join("Trash");
+        let target = t.path().join("keep.txt");
+        std::fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, root.join("files/l")).unwrap();
+        std::fs::write(root.join("info/l.trashinfo"), "[Trash Info]\nPath=/home/u/l\nDeletionDate=2026-01-01T00:00:00\n").unwrap();
+        let item = list_in(&root).unwrap().remove(0);
+        assert!(matches!(purge_in(&root, &item), OpResult::Ok(_)));
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn purge_rejects_bad_names_and_reports_missing() {
+        let t = fixture();
+        let root = t.path().join("Trash");
+        let mut item = TrashItem { name: "../x".into(), original: "/a".into(), deleted_at: String::new(), is_dir: false, size: 0 };
+        assert!(matches!(purge_in(&root, &item), OpResult::Err(_)));
+        item.name = "gone".into();
+        assert!(matches!(purge_in(&root, &item), OpResult::NotFound));
     }
 
     #[test]

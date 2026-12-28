@@ -19,6 +19,10 @@ pub fn line<'a>(app: &'a App, theme: &Theme) -> Option<Line<'a>> {
             "nvim is not installed - install it now via sudo pacman -S neovim? [y/N]",
             Style::default().fg(theme.yellow),
         ))),
+        Mode::ConfirmTrashPurge { picks, .. } => Some(Line::from(Span::styled(
+            format!("permanently delete {} item(s) from the trash? This cannot be undone. [y/N]", picks.len()),
+            Style::default().fg(theme.red),
+        ))),
         Mode::ConfirmDelete(buf) => Some(Line::from(vec![
             Span::styled(
                 "type 'yes' to permanently delete, Esc to cancel: ",

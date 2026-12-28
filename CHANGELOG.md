@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.0] - 2026-12-28
+
+### Added
+
+- Trash browser can permanently delete: `x` or `Delete` removes the marked items (or the highlighted one), `E` empties the whole trash. Both ask `[y/N]` first. A trashed symlink is unlinked and its target is never touched.
+
 ## [0.7.0] - 2026-12-19
 
 ### Added

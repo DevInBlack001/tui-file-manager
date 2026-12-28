@@ -92,6 +92,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let Mode::Trash { items, selected, marked } = &app.mode {
         render_trash(frame, area, app, items, *selected, marked);
     }
+    if let Mode::ConfirmTrashPurge { items, selected, picks } = &app.mode {
+        let marked: std::collections::HashSet<usize> = picks.iter().copied().collect();
+        render_trash(frame, area, app, items, *selected, &marked);
+    }
     if matches!(app.mode, Mode::ContextMenu { .. }) {
         menu::render_context_menu(frame, area, app, &mut hits);
     }

@@ -20,7 +20,7 @@ fn mode_label(app: &App) -> &'static str {
         Mode::Search => "SEARCH",
         Mode::GotoPath(_) => "GOTO",
         Mode::Prompt(..) => "INPUT",
-        Mode::ConfirmDelete(_) | Mode::ConfirmInstallEditor => "CONFIRM",
+        Mode::ConfirmDelete(_) | Mode::ConfirmInstallEditor | Mode::ConfirmTrashPurge { .. } => "CONFIRM",
         Mode::Help { .. } => "HELP",
         Mode::OpenWithPicker { .. } => "OPEN WITH",
         Mode::Trash { .. } => "TRASH",

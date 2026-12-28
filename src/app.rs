@@ -162,6 +162,9 @@ pub enum Mode {
     /// Trash browser (`T`): lists freedesktop trash items, newest first.
     /// `marked` holds indices into `items` toggled with Space.
     Trash { items: Vec<TrashItem>, selected: usize, marked: HashSet<usize> },
+    /// y/N confirmation before permanently deleting `picks` (indices into
+    /// `items`) from the trash. Anything but `y` returns to the browser.
+    ConfirmTrashPurge { items: Vec<TrashItem>, selected: usize, picks: Vec<usize> },
     /// Right-click menu anchored at screen cell `at`.
     ContextMenu { items: Vec<MenuAction>, selected: usize, at: (u16, u16) },
     /// Copy/Move/Cancel choice after dropping `paths` onto folder `dest`.
@@ -1047,7 +1050,7 @@ impl App {
             Mode::ZfsImportPicker { pools, .. } => Some(crate::ui::menu::zfs_picker_rect(pools.len(), self.screen)),
             Mode::Help { .. } => Some(crate::ui::help_rect(self.screen)),
             Mode::OpenWithPicker { .. } => Some(crate::ui::open_with_rect(self.screen)),
-            Mode::Trash { .. } => Some(crate::ui::trash_rect(self.screen)),
+            Mode::Trash { .. } | Mode::ConfirmTrashPurge { .. } => Some(crate::ui::trash_rect(self.screen)),
             Mode::Normal if matches!(self.drag, DragState::Resize { .. }) => Some(self.screen),
             Mode::Normal if matches!(self.drag, DragState::Band { .. }) => self.band_rect(),
             Mode::Normal => self.ghost_label().map(|l| crate::ui::menu::ghost_rect(&l, self.mouse_pos, self.screen)),
@@ -2704,8 +2707,46 @@ impl App {
                     _ => self.mode = Mode::Normal,
                 }
             }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                let picks: Vec<usize> = if marked.is_empty() { vec![selected] } else { let mut v: Vec<_> = marked.into_iter().collect(); v.sort_unstable(); v };
+                self.mode = Mode::ConfirmTrashPurge { items, selected, picks };
+            }
+            KeyCode::Char('E') => {
+                let picks: Vec<usize> = (0..items.len()).collect();
+                self.mode = Mode::ConfirmTrashPurge { items, selected, picks };
+            }
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('T') => self.mode = Mode::Normal,
             _ => self.mode = Mode::Trash { items, selected, marked },
+        }
+    }
+
+    fn handle_trash_purge_key(&mut self, key: KeyEvent, items: Vec<TrashItem>, selected: usize, picks: Vec<usize>) {
+        if !matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+            self.mode = Mode::Trash { items, selected, marked: HashSet::new() };
+            return;
+        }
+        let mut ok = 0usize;
+        let mut errors = Vec::new();
+        for i in picks {
+            let Some(item) = items.get(i) else { continue };
+            match trash::purge(item) {
+                OpResult::Ok(_) => ok += 1,
+                OpResult::PermissionDenied => errors.push(format!("permission denied: {}", item.name)),
+                OpResult::NotFound => errors.push(format!("no longer in trash: {}", item.name)),
+                OpResult::Err(e) => errors.push(e),
+            }
+        }
+        if errors.is_empty() {
+            self.set_status(format!("permanently deleted {ok} item(s) from the trash"));
+        } else {
+            self.set_error(format!("deleted {ok}; {}", errors.join("; ")));
+        }
+        match trash::list() {
+            Ok(rest) if !rest.is_empty() => {
+                let selected = selected.min(rest.len() - 1);
+                self.mode = Mode::Trash { items: rest, selected, marked: HashSet::new() };
+            }
+            _ => self.mode = Mode::Normal,
         }
     }
 
@@ -2763,6 +2804,7 @@ impl App {
             Mode::Prompt(kind, buf) => self.handle_prompt_key(key, kind, buf),
             Mode::ConfirmDelete(buf) => self.handle_confirm_delete_key(key, buf),
             Mode::ConfirmInstallEditor => return self.handle_confirm_install_editor_key(key),
+            Mode::ConfirmTrashPurge { items, selected, picks } => self.handle_trash_purge_key(key, items, selected, picks),
             Mode::OpenWithPicker { apps, selected } => self.handle_open_with_picker_key(key, apps, selected),
             Mode::Trash { items, selected, marked } => self.handle_trash_key(key, items, selected, marked),
             Mode::ContextMenu { items, selected, at } => self.handle_menu_key(key, items, selected, at),
@@ -3355,6 +3397,26 @@ mod mouse_tests {
 
     /// An app rooted in a temp dir with `adir/`, `a.txt`, `b.txt`, `c.txt`,
     /// recents redirected into the temp dir so tests never touch real state.
+    fn trash_item(name: &str) -> TrashItem {
+        TrashItem { name: name.into(), original: format!("/x/{name}").into(), deleted_at: String::new(), is_dir: false, size: 0 }
+    }
+
+    #[test]
+    fn trash_purge_keys_ask_before_deleting_and_cancel_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(&dir);
+        let items = vec![trash_item("a"), trash_item("b"), trash_item("c")];
+        app.mode = Mode::Trash { items: items.clone(), selected: 1, marked: HashSet::new() };
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(matches!(&app.mode, Mode::ConfirmTrashPurge { picks, .. } if *picks == vec![1]));
+        app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Trash { .. }));
+        app.on_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::NONE));
+        assert!(matches!(&app.mode, Mode::ConfirmTrashPurge { picks, .. } if *picks == vec![0, 1, 2]));
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Trash { .. }));
+    }
+
     fn test_app(dir: &tempfile::TempDir) -> App {
         std::fs::create_dir(dir.path().join("adir")).unwrap();
         for n in ["a.txt", "b.txt", "c.txt"] {

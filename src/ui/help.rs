@@ -209,6 +209,8 @@ const POPUPS: &[Section] = &[
             ("Space", "mark the item and move down"),
             ("a", "mark all"),
             ("Enter, r", "restore the marked items, or the current one"),
+            ("x, Delete", "permanently delete the marked items, or the current one (asks y/N)"),
+            ("E", "empty the trash: permanently delete everything (asks y/N)"),
             ("Esc, q, T", "close"),
         ],
     },
@@ -263,6 +265,7 @@ const NEWS: &[Section] = &[
         kind: Kind::News,
         rows: &[
             ("ZFS eject and import", "E exports a pool, I imports one; both confirm first and use pkexec"),
+            ("Delete from the trash", "in the trash browser x or Delete removes items for good, E empties the trash; both ask y/N"),
             ("Open from other apps", "fim <path> opens a folder or a file's parent; desktop entry and FileManager1 helper"),
         ],
     },
