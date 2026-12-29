@@ -26,7 +26,7 @@ optdepends=(
 provides=('fim')
 conflicts=('fim')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/DevInBlack001/tui-file-manager/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('b780901d8cfd7d89af332cef8a8509086c18e8fcfdeda8c0ced641faf591a349')
+sha256sums=('c92bd6f39e0f72dea529271d5e59cc00b464165f2551a37cea142a6bda42493b')
 
 prepare() {
     cd "$pkgname-$pkgver"
