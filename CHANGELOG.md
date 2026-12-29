@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.9.0] - 2026-12-29
+
+### Added
+
+- Pick mode: `fim --choose-dir FILE [PATH]` lets other tools use fim as a folder picker. Press `C` to write the current folder's absolute path to FILE (mode 0600, symlinks refused) and exit 0. Quitting any other way exits 1 and leaves FILE untouched.
+
 ## [0.8.0] - 2026-12-28
 
 ### Added

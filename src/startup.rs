@@ -29,6 +29,8 @@ pub enum StartTarget {
 pub struct StartPlan {
     pub target: Option<StartTarget>,
     pub notices: Vec<String>,
+    /// `--choose-dir FILE`: pick mode. `C` writes the current folder here.
+    pub choose_dir: Option<PathBuf>,
 }
 
 /// Parse the arguments after the program name (options such as `--help` are
@@ -37,7 +39,19 @@ pub fn parse_args(args: &[String], cwd: &Path) -> Result<StartPlan, String> {
     let mut plan = StartPlan::default();
     let mut options_done = false;
     let mut seen = 0usize;
-    for arg in args {
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if !options_done && arg == "--choose-dir" {
+            let Some(file) = it.next() else {
+                return Err("--choose-dir needs a file argument".to_string());
+            };
+            if file.is_empty() || file.len() > MAX_ARG_LEN || file.chars().any(|c| c.is_control()) {
+                return Err("invalid --choose-dir file".to_string());
+            }
+            let p = PathBuf::from(file);
+            plan.choose_dir = Some(if p.is_absolute() { p } else { cwd.join(p) });
+            continue;
+        }
         if !options_done && arg == "--" {
             options_done = true;
             continue;
@@ -242,5 +256,30 @@ mod tests {
     fn notices_are_sanitized_and_clipped() {
         let plan = parse_args(&args(&["/nonexistent/\u{202e}x"]), Path::new("/")).unwrap();
         assert!(!plan.notices[0].contains('\u{202e}'));
+    }
+
+    #[test]
+    fn parse_args_reads_choose_dir_file() {
+        let plan = parse_args(&args(&["--choose-dir", "/tmp/pick"]), Path::new("/")).unwrap();
+        assert_eq!(plan.choose_dir, Some(PathBuf::from("/tmp/pick")));
+        assert_eq!(plan.target, None);
+    }
+
+    #[test]
+    fn parse_args_choose_dir_without_value_errors() {
+        assert!(parse_args(&args(&["--choose-dir"]), Path::new("/")).is_err());
+    }
+
+    #[test]
+    fn choose_dir_target_is_not_treated_as_a_path_arg() {
+        let plan = parse_args(&args(&["--choose-dir", "/tmp/pick", "/"]), Path::new("/")).unwrap();
+        assert_eq!(plan.target, Some(StartTarget::Dir(PathBuf::from("/"))));
+        assert!(plan.notices.is_empty());
+    }
+
+    #[test]
+    fn choose_dir_relative_file_anchors_to_cwd() {
+        let plan = parse_args(&args(&["--choose-dir", "out"]), Path::new("/srv")).unwrap();
+        assert_eq!(plan.choose_dir, Some(PathBuf::from("/srv/out")));
     }
 }

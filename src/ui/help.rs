@@ -92,6 +92,7 @@ const KEYS: &[Section] = &[
             ("c / x / p", "copy / cut / paste into this folder (via ftctl)"),
             ("u", "send to a remote host over SSH: user@host:/path"),
             ("P", "show the clipboard"),
+            ("C", "pick mode only (--choose-dir): choose this folder and exit"),
         ],
     },
     Section {
@@ -688,7 +689,7 @@ mod tests {
     fn every_listed_normal_key_is_documented() {
         let docs = documented_keys();
         for k in [
-            "X", "Z", "E", "I", "+", "-", "F5", "Ctrl+0", "b", "T", "P", "L", "u", "O", ".", "s", "S", "v", "z", "R", "?", "1-9", "=",
+            "X", "Z", "E", "I", "+", "-", "F5", "Ctrl+0", "b", "T", "P", "C", "L", "u", "O", ".", "s", "S", "v", "z", "R", "?", "1-9", "=",
             "j", "k", "l", "h", "Enter", "Backspace", "~", "g", "/", "e", "o", "Tab", "Space", "m", "\\", "w", "a", "Esc", "c", "x", "p", "d", "D", "r",
             "n", "t", "q", "Ctrl+C", "Down", "Up",
         ] {

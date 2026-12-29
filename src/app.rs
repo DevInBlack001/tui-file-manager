@@ -370,6 +370,10 @@ pub struct App {
 
     pub status: Option<StatusMsg>,
     pub should_quit: bool,
+    /// Pick mode (`--choose-dir FILE`): where the chosen folder is written.
+    pub choose_dir: Option<PathBuf>,
+    /// The folder confirmed with `C` in pick mode.
+    pub chosen_dir: Option<PathBuf>,
 
     /// Screen hit regions recorded by the last draw.
     pub hits: HitMap,
@@ -510,6 +514,8 @@ impl App {
             pending_open_path: None,
             status: None,
             should_quit: false,
+            choose_dir: None,
+            chosen_dir: None,
             hits: HitMap::default(),
             needs_redraw: true,
             hover: None,
@@ -2180,6 +2186,7 @@ impl App {
     /// arguments that could not be used.
     pub fn apply_start(&mut self, plan: crate::startup::StartPlan) {
         use crate::startup::StartTarget;
+        self.choose_dir = plan.choose_dir.clone();
         match plan.target {
             Some(StartTarget::Dir(dir)) => self.enter_dir(dir),
             Some(StartTarget::File { dir, name }) => {
@@ -2962,6 +2969,11 @@ impl App {
             KeyCode::Char('a') => self.select_all_visible(),
             KeyCode::Esc => {
                 if self.sidebar_focused { self.sidebar_focused = false } else { self.clear_selection() }
+            }
+            KeyCode::Char('C') if self.choose_dir.is_some() && !self.viewing_recents => {
+                self.chosen_dir = Some(self.cwd.clone());
+                self.should_quit = true;
+                return Action::Quit;
             }
             KeyCode::Char('c') => self.copy_selection(),
             KeyCode::Char('x') => self.cut_selection(),
@@ -3884,11 +3896,13 @@ mod mouse_tests {
         app.apply_start(StartPlan {
             target: Some(StartTarget::Dir(other.path().to_path_buf())),
             notices: vec![],
+            choose_dir: None,
         });
         assert_eq!(app.cwd, other.path());
         app.apply_start(StartPlan {
             target: Some(StartTarget::File { dir: dir.path().to_path_buf(), name: "b.txt".into() }),
             notices: vec!["cannot open x: no such file or folder".to_string()],
+            choose_dir: None,
         });
         assert_eq!(app.cwd, dir.path());
         assert_eq!(app.visible_entries()[app.cursor].name, "b.txt");
@@ -3896,6 +3910,7 @@ mod mouse_tests {
         app.apply_start(StartPlan {
             target: Some(StartTarget::File { dir: dir.path().to_path_buf(), name: ".hidden".into() }),
             notices: vec![],
+            choose_dir: None,
         });
         assert_eq!(app.visible_entries()[app.cursor].name, ".hidden", "hidden files are revealed when asked for");
     }

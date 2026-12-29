@@ -148,6 +148,14 @@ Run `fim` from any directory. Press `?` at any time for the in-app help, a paged
 - **Default folder handler.** `install.sh` and the PKGBUILD's desktop entry register `fim.desktop` with `MimeType=inode/directory;` and `Exec=fim %U`. Only `install.sh` also runs `xdg-mime default fim.desktop inode/directory` (a package cannot set a per-user default; run that command yourself after a package install). `xdg-open some/folder` and "open folder" buttons that use the MIME default then start fim in your terminal (the entry has `Terminal=true`).
 - **`org.freedesktop.FileManager1`.** Browsers and chat clients call this D-Bus interface for "Show in folder". `packaging/fim-filemanager1` (installed next to `fim`, or to `/usr/bin` by the package) owns the name on the session bus, implements `ShowFolders`, `ShowItems` and `ShowItemProperties`, and runs `xdg-terminal-exec fim <path>` for each folder or item. It is started on demand through a D-Bus activation file and exits after 30 seconds idle. It needs `python-gobject` and `xdg-terminal-exec`. `install.sh` never overwrites another file manager's `org.freedesktop.FileManager1.service`; it prints a notice and skips. The package installs the helper to `/usr/bin` but ships the D-Bus activation file only as an example under `/usr/share/doc/fim/examples/`, because other file managers own that system path; `install.sh` (user level) enables it and will take over "Show in folder" from an installed Nautilus or Dolphin for your user. Environment overrides: `FIM_TERMINAL_EXEC` and `FIM_BIN` (absolute, executable paths) and `FIM_FM1_IDLE_SECONDS` (1 to 300, default 30).
 
+### Pick mode
+
+`fim --choose-dir FILE [PATH]` turns fim into a folder picker for other programs. Browse as usual and press `C` to write the current folder's absolute path to `FILE` and exit with status 0. Any other way of quitting exits with status 1 and leaves `FILE` untouched. `FILE` is created with mode 0600 and symlinks are refused.
+
+```sh
+fim --choose-dir "$XDG_RUNTIME_DIR/pick" ~/Downloads && dest=$(cat "$XDG_RUNTIME_DIR/pick")
+```
+
 ## Configuration
 
 fim reads `$XDG_CONFIG_HOME/tui-fm/config.toml`, created with sensible defaults on first run:

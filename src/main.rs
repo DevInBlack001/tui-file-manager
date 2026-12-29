@@ -71,10 +71,39 @@ fn main() {
 
     let _ = restore_terminal(&mut terminal);
 
+    if let Some(file) = app.choose_dir.clone() {
+        let code = match app.chosen_dir.as_ref() {
+            Some(dir) => match write_chosen_dir(&file, dir) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("[fim] cannot write the chosen folder: {e}");
+                    1
+                }
+            },
+            None => 1,
+        };
+        std::process::exit(code);
+    }
+
     if let Err(e) = result {
         eprintln!("[fim] error: {e}");
         std::process::exit(1);
     }
+}
+
+/// Write the chosen folder to `file` (0600, symlinks refused, truncated).
+fn write_chosen_dir(file: &std::path::Path, dir: &std::path::Path) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NOCTTY)
+        .open(file)?;
+    f.write_all(dir.as_os_str().as_bytes())
 }
 
 fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::Result<()> {
@@ -395,6 +424,8 @@ fn print_help() {
     println!("Options:");
     println!("  -V, --version   Print version and exit");
     println!("  -h, --help      Print this help and exit");
+    println!("  --choose-dir FILE  Pick mode: press C to write the current folder's path to FILE");
+    println!("                  and exit 0; quitting any other way exits 1 and leaves FILE alone");
     println!("  --              Treat the remaining arguments as paths");
     println!();
     println!("Run with no arguments to browse the current directory. Press ? inside fim for the full keybinding reference.");
