@@ -293,6 +293,8 @@ pub struct PaneState {
 pub struct App {
     /// Second pane of a split window (`\`); `None` when not split.
     pub split: Option<PaneState>,
+    /// True when the live (focused) pane sits on the right side of the split.
+    pub split_live_right: bool,
     pub config: Config,
     pub theme: Theme,
     pub xdg: XdgDirs,
@@ -501,6 +503,7 @@ impl App {
             preview_area: Rect::new(0, 0, 40, 20),
             preview_zoom: false,
             split: None,
+            split_live_right: false,
             screen: Rect::new(0, 0, 80, 24),
             focused_mime: None,
             focused_job: None,
@@ -2847,6 +2850,7 @@ impl App {
 
     /// `\`: split the window into two panes, or close the second one.
     fn toggle_split(&mut self) {
+        self.split_live_right = false;
         if self.split.take().is_some() {
             self.set_status("split closed".to_string());
         } else {
@@ -2878,7 +2882,9 @@ impl App {
         std::mem::swap(&mut self.history, &mut other.history);
         std::mem::swap(&mut self.forward, &mut other.forward);
         std::mem::swap(&mut self.viewing_recents, &mut other.viewing_recents);
+        self.split_live_right = !self.split_live_right;
         self.refresh_split_listings();
+        self.request_preview();
     }
 
     /// Re-read both panes, keeping each cursor.

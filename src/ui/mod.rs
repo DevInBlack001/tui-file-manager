@@ -51,17 +51,23 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if panes.sidebar.width > 0 && panes.sidebar.height > 0 {
         sidebar::render(frame, panes.sidebar, app, &mut hits);
     }
-    if !app.preview_zoom {
+    let split_active = app.split.is_some() && !app.preview_zoom && panes.preview.width > 0;
+    if !app.preview_zoom && !(split_active && app.split_live_right) {
         filelist::render(frame, panes.filelist, app, &mut hits);
     }
-    if app.split.is_some() && !app.preview_zoom && panes.preview.width > 0 {
+    if split_active {
         let area = Rect::new(
             panes.preview.x,
             panes.preview.y,
             panes.preview.width,
             (panes.stats.y + panes.stats.height).max(panes.preview.y + panes.preview.height) - panes.preview.y,
         );
-        filelist::render_split(frame, area, app, &mut hits);
+        if app.split_live_right {
+            filelist::render(frame, area, app, &mut hits);
+            filelist::render_split(frame, panes.filelist, app, &mut hits);
+        } else {
+            filelist::render_split(frame, area, app, &mut hits);
+        }
     } else if panes.preview.width > 0 && panes.preview.height > 0 {
         if app.config.ui.layout_mode == crate::config::LayoutMode::Disks {
             disks::render(frame, panes.preview, &app.theme);

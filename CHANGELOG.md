@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.9.1] - 2026-12-29
+
+### Fixed
+
+- Split window: `w` (and clicking the other pane) now moves focus between two panes that stay where they are. Before, the two folders traded sides on screen and the focus highlight stayed put. The preview also refreshes after switching.
+
 ## [0.9.0] - 2026-12-29
 
 ### Added
